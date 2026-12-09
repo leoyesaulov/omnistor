@@ -1,0 +1,12 @@
+.git
+.gitignore
+node_modules
+web/dist
+.env
+.env.*
+!.env.example
+data
+test
+*.md
+!README.md
+.claude

@@ -1,0 +1,164 @@
+# ---------------------------------------------------------------------------
+# Omnistor — Docker Compose stack.
+#
+# Two containers on one private bridge network:
+#   app         Node 26 + Hono, no published ports at all
+#   cloudflared Cloudflare Tunnel connector — the ONLY ingress
+#
+# Deliberate absences, each load-bearing:
+#   * no `ports:` anywhere          -> the app is unreachable from the host,
+#                                      the LAN and the internet. Strictly
+#                                      stronger than binding 127.0.0.1,
+#                                      because even local processes are out.
+#   * no /var/run/docker.sock       -> mounting the docker socket would be
+#                                      equivalent to handing over the host.
+#   * no bind mount of /storage     -> only /storage/omnistor is mounted, so
+#                                      /storage/sanos is outside the
+#                                      container's filesystem namespace
+#                                      entirely. Structural, not a permission
+#                                      check.
+# ---------------------------------------------------------------------------
+
+name: omnistor
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: omnistor-app:local
+    restart: unless-stopped
+
+    # Container uid 0 is NOT host root here. Docker on this machine runs
+    # rootless, so the user namespace maps:
+    #     container uid 0    -> host uid 1000 (omni), unprivileged
+    #     container uid 1000 -> host uid 100999, a subuid nobody owns
+    # Running as container uid 0 is therefore what keeps /storage/omnistor
+    # readable by the human who owns it, with no chown and no sudo. The
+    # process is stripped of everything that could matter anyway (see
+    # cap_drop / security_opt / read_only below).
+    # On ROOTFUL Docker this must instead be "1000:1000", and
+    # /storage/omnistor must be chowned to 1000:1000.
+    user: "0:0"
+
+    # --- hardening ---------------------------------------------------------
+    read_only: true            # root filesystem immutable; /data and /tmp only
+    cap_drop: [ALL]            # no capabilities whatsoever
+    security_opt:
+      - no-new-privileges:true # setuid binaries cannot escalate
+    tmpfs:
+      # Node wants a scratch dir; keep it small, non-exec and capped so it
+      # cannot be used as unbounded memory-backed storage.
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+
+    # --- resource ceilings (a runaway here must not take the host down) ----
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 256
+
+    # --- configuration -----------------------------------------------------
+    # Secrets (TUNNEL_TOKEN, CF_ACCESS_AUD) live only in .env, which is
+    # gitignored and should be chmod 600. Never inline them here.
+    env_file: .env
+    environment:
+      # `environment` wins over `env_file`, so these cannot be overridden by
+      # a stray line in .env — which is the point for NODE_ENV: it is what
+      # makes the dev auth bypass refuse to initialize.
+      NODE_ENV: production
+      DATA_DIR: /data
+      # Refuse to start unless /data/.omnistor-volume exists and matches the
+      # filesystem device id recorded in it. Guards against the `nofail`
+      # fstab entry silently leaving us writing to the 52G root partition.
+      REQUIRE_VOLUME_SENTINEL: "1"
+
+    volumes:
+      # Long syntax on purpose: `create_host_path: false` makes Compose refuse
+      # to start if /storage/omnistor is missing, rather than inventing the
+      # directory on whatever filesystem happens to be at /storage. Run
+      # `make init-storage` once instead.
+      # Source is the subdirectory, NEVER the partition root /storage.
+      - type: bind
+        source: /storage/omnistor
+        target: /data
+        bind:
+          create_host_path: false
+
+    # Unauthenticated liveness probe; /healthz reveals nothing but "I'm up".
+    # node -e rather than curl: the alpine runtime image has no curl, and we
+    # are not installing one just for this.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        # String concatenation, not a template literal: Compose would
+        # interpolate ${...} out of this before the container ever sees it.
+        - |
+          fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/healthz')
+            .then(r => process.exit(r.ok ? 0 : 1))
+            .catch(() => process.exit(1));
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+    networks: [omnistor]
+
+  cloudflared:
+    # Official Cloudflare connector, pinned by digest (tag = 2026.12.0).
+    # Refresh with: docker buildx imagetools inspect cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    restart: unless-stopped
+
+    # Remotely-managed tunnel: all routing (cloud.omniserv.me -> http://app:8787)
+    # is configured in the Zero Trust dashboard, so there is no config file and
+    # no cert.pem anywhere on the host.
+    command: tunnel --no-autoupdate run
+
+    # Deliberately NO `env_file:` here. cloudflared needs exactly one value,
+    # so it gets exactly one value — CF_ACCESS_AUD and the rest of the app's
+    # config never enter this container's environment. Compose interpolates
+    # ${TUNNEL_TOKEN} from ./.env, and `:?` makes a missing or empty token a
+    # startup error instead of a connector that silently never connects.
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?TUNNEL_TOKEN must be set in .env}
+
+    # Same hardening. No `user:` override: this container touches no host
+    # path, so the image default is fine and whatever subuid it maps to is
+    # irrelevant.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      # Not a volume — memory only. Cheap insurance so a read-only rootfs
+      # cannot break a temp write inside the connector.
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+
+    # No volumes. Never the docker socket.
+
+    depends_on:
+      - app
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks: [omnistor]
+
+networks:
+  omnistor:
+    name: omnistor
+    driver: bridge
