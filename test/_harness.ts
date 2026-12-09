@@ -19,6 +19,11 @@ export interface Harness {
   dataDir: string;
   /** Request as `email` (default: Alice). */
   req(pathname: string, init?: RequestInit, email?: string): Promise<Response>;
+  /**
+   * Identified, but with none of the headers a browser would attach to prove
+   * same-origin. Exercises the fail-closed branch of `bodyTypeGuard`.
+   */
+  reqRaw(pathname: string, init?: RequestInit, email?: string): Promise<Response>;
   /** Request with no identity at all — for the public routes. */
   anon(pathname: string, init?: RequestInit): Promise<Response>;
   getJson<T>(pathname: string, email?: string): Promise<T>;
@@ -52,10 +57,20 @@ export async function makeHarness(overrides: EnvOverrides = {}): Promise<Harness
   const server = await startServer(env, { enforce: false });
   const base = server.baseUrl;
 
-  const req = (pathname: string, init: RequestInit = {}, email: string = ALICE): Promise<Response> => {
+  const reqRaw = (pathname: string, init: RequestInit = {}, email: string = ALICE): Promise<Response> => {
     const headers = new Headers(init.headers);
     headers.set('X-Dev-Email', email);
     return fetch(base + pathname, { ...init, headers });
+  };
+
+  const req = (pathname: string, init: RequestInit = {}, email: string = ALICE): Promise<Response> => {
+    const headers = new Headers(init.headers);
+    // Deliberate, not incidental: `bodyTypeGuard` fails closed on a mutating
+    // request that proves nothing about its origin, and a browser always
+    // sends this. Stating it here keeps the harness an honest browser stand-in
+    // instead of quietly exempting every test from the CSRF rule.
+    if (!headers.has('sec-fetch-site')) headers.set('Sec-Fetch-Site', 'same-origin');
+    return reqRaw(pathname, { ...init, headers }, email);
   };
 
   const bodyInit = (method: string, body: unknown): RequestInit => ({
@@ -69,6 +84,7 @@ export async function makeHarness(overrides: EnvOverrides = {}): Promise<Harness
     base,
     dataDir,
     req,
+    reqRaw,
     anon: (pathname, init = {}) => fetch(base + pathname, init),
     getJson: async <T>(pathname: string, email?: string): Promise<T> => {
       const res = await req(pathname, {}, email);

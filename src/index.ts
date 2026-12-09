@@ -4,8 +4,11 @@
  * Route order matters and is deliberate:
  *   1. /healthz          liveness, unauthenticated, reveals nothing
  *   2. /s/*              the public share router — mounted BEFORE auth
- *   3. /api/*            CSRF guard → rate limit → auth → handlers
- *   4. everything else   the SPA
+ *   3. /lan/*            the LAN enrollment handoff — also before auth, and
+ *                        deliberately outside /api/* so the CSRF guard does
+ *                        not refuse the cross-origin navigation that lands here
+ *   4. /api/*            CSRF guard → rate limit → auth → handlers
+ *   5. everything else   the SPA
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,6 +26,7 @@ import { uploadRoutes } from './routes/uploads.ts';
 import { downloadRoutes } from './routes/download.ts';
 import { shareRoutes } from './routes/shares.ts';
 import { publicRoutes } from './routes/public.ts';
+import { lanPublicRoutes, lanRoutes } from './routes/lan.ts';
 
 const STATIC_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -81,9 +85,18 @@ export function createApp(ctx: AppCtx): Hono {
   app.use('/s/*', publicLimiter.middleware);
   app.route('/s', publicRoutes(ctx));
 
-  // 3 — the authenticated API.
+  // 3 — the LAN enrollment handoff. Anonymous by construction: the handoff
+  // token in the URL *is* the credential, so this gets the tight public
+  // limiter rather than the API's, and a wrong guess costs a token.
+  if (cfg.lanBaseUrl !== null) {
+    const lanLimiter = createRateLimiter({ capacity: 30, refillPerSecond: 0.5 });
+    app.use('/lan/*', lanLimiter.middleware);
+    app.route('/lan', lanPublicRoutes(ctx));
+  }
+
+  // 4 — the authenticated API.
   const apiLimiter = createRateLimiter({ capacity: 600, refillPerSecond: 20 });
-  app.use('/api/*', bodyTypeGuard());
+  app.use('/api/*', bodyTypeGuard(cfg));
   app.use('/api/*', apiLimiter.middleware);
   // Outside requireAuth, so rejected requests are logged too. Records email +
   // action + node id, never a token or a JWT.
@@ -94,12 +107,18 @@ export function createApp(ctx: AppCtx): Hono {
   app.route('/api', uploadRoutes(ctx));
   app.route('/api', downloadRoutes(ctx));
   app.route('/api', shareRoutes(ctx));
+  app.route('/api', lanRoutes(ctx));
 
-  // 4 — the SPA. Access gates this path at the edge in production.
+  // 5 — the SPA. Access gates this path at the edge in production.
   app.on(['GET', 'HEAD'], '/*', (c) => {
     const urlPath = new URL(c.req.url).pathname;
-    // An unmatched API or share path is a 404, never the SPA shell.
-    if (urlPath === '/api' || urlPath.startsWith('/api/') || urlPath === '/s' || urlPath.startsWith('/s/')) {
+    // An unmatched API, share or LAN path is a 404, never the SPA shell. For
+    // /lan/* that matters most when no LAN ingress is configured and the
+    // router above was never mounted: serving the app shell there would look
+    // like a working enrollment link.
+    if (urlPath === '/api' || urlPath.startsWith('/api/')
+      || urlPath === '/s' || urlPath.startsWith('/s/')
+      || urlPath === '/lan' || urlPath.startsWith('/lan/')) {
       return onNotFound(c);
     }
     const direct = staticFile(cfg.webDir, urlPath);
@@ -142,7 +161,7 @@ export function bootstrap(env: Env = process.env, opts: { enforce?: boolean } = 
   else enforceDataDirs(cfg);
 
   const db = openDb(cfg);
-  const auth = createAuthenticator(cfg);
+  const auth = createAuthenticator(cfg, db);
   const ctx: AppCtx = { cfg, db, auth };
   const app = createApp(ctx);
   const sweeper = startSweeper(cfg, db);

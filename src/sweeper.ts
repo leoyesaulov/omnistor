@@ -9,6 +9,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { Config } from './config.ts';
 import { all, countReferences, run, type Db } from './db.ts';
+import { sweepLanExpired } from './lan.ts';
 import { stagingPath } from './blobs.ts';
 import { UUID_RE } from './http.ts';
 
@@ -19,6 +20,8 @@ export interface SweepReport {
   uploadsDropped: number;
   stagingFilesRemoved: number;
   orphanBlobsRemoved: number;
+  /** Expired LAN sessions and unclaimed enrollment handoffs. */
+  lanRowsDropped: number;
 }
 
 /** Drops `uploads` rows (and their staging files) older than the cutoff. */
@@ -119,8 +122,11 @@ export async function sweepOnce(cfg: Config, db: Db, now = Date.now()): Promise<
     uploadsDropped: await sweepUploads(cfg, db, cutoff),
     stagingFilesRemoved: await sweepStaging(cfg, db, cutoff),
     orphanBlobsRemoved: await sweepOrphanBlobs(cfg, db, cutoff),
+    // Not cutoff-based: these rows carry their own expiry, so `now` is the
+    // only thing that decides.
+    lanRowsDropped: sweepLanExpired(db, now),
   };
-  if (report.uploadsDropped > 0 || report.stagingFilesRemoved > 0 || report.orphanBlobsRemoved > 0) {
+  if (report.uploadsDropped > 0 || report.stagingFilesRemoved > 0 || report.orphanBlobsRemoved > 0 || report.lanRowsDropped > 0) {
     console.log('[omnistor] sweep', report);
   }
   return report;

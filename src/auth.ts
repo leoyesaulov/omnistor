@@ -8,6 +8,7 @@ import type { MiddlewareHandler } from 'hono';
 import { accessConfigured, normalizeEmail, type Config } from './config.ts';
 import { ensureUser, type Db, type UserRow } from './db.ts';
 import { ApiError } from './http.ts';
+import { identifyFromCookie } from './lan.ts';
 
 export const ACCESS_JWT_HEADER = 'cf-access-jwt-assertion';
 export const DEV_EMAIL_HEADER = 'x-dev-email';
@@ -94,10 +95,10 @@ export async function verifyAccessToken(token: string | undefined | null, opts: 
 export interface Authenticator {
   /** Resolves the caller's identity from request headers alone. */
   identify(headers: Headers): Promise<Identity>;
-  mode: 'access' | 'dev-bypass';
+  mode: 'access' | 'access+lan' | 'lan' | 'dev-bypass';
 }
 
-export function createAuthenticator(cfg: Config): Authenticator {
+export function createAuthenticator(cfg: Config, db: Db): Authenticator {
   if (cfg.devBypassEmail !== null) {
     if (cfg.isProduction) {
       // Defence in depth: config.ts already refuses this combination.
@@ -119,7 +120,24 @@ export function createAuthenticator(cfg: Config): Authenticator {
   }
 
   if (!accessConfigured(cfg)) {
-    throw new Error('Cloudflare Access is not configured and no dev bypass is set; refusing to serve unauthenticated');
+    if (cfg.lanBaseUrl === null) {
+      throw new Error('Cloudflare Access is not configured and no dev bypass is set; refusing to serve unauthenticated');
+    }
+    // LAN sessions without Access is a coherent thing to run locally, but as a
+    // deployment it is a dead end: enrollment is bootstrapped from an
+    // Access-authenticated request, so there would be no way to admit a first
+    // device. Refuse it as the misconfiguration it is.
+    if (cfg.isProduction) {
+      throw new Error('LAN_BASE_URL is set but Cloudflare Access is not configured; there would be no way to enrol a first device');
+    }
+    return {
+      mode: 'lan',
+      identify: async (headers) => {
+        const viaCookie = identifyFromCookie(db, cfg, headers, Date.now());
+        if (viaCookie === null) throw new ApiError('unauthorized', 'no valid LAN session');
+        return viaCookie;
+      },
+    };
   }
 
   const jwks = createRemoteJWKSet(new URL(cfg.jwksUrl as string));
@@ -130,12 +148,46 @@ export function createAuthenticator(cfg: Config): Authenticator {
     allowedEmails: cfg.allowedEmails,
   };
 
+  const lanEnabled = cfg.lanBaseUrl !== null;
+
   return {
-    mode: 'access',
-    // The header only. The CF_Authorization cookie is deliberately ignored:
-    // a cookie is attached by the browser on any navigation, the header is
-    // injected by Access itself.
-    identify: (headers) => verifyAccessToken(headers.get(ACCESS_JWT_HEADER), opts),
+    mode: lanEnabled ? 'access+lan' : 'access',
+    /**
+     * Access first, then a LAN session.
+     *
+     * Cloudflare's own `CF_Authorization` cookie is still ignored — it is
+     * attached by the browser on any navigation, whereas the header is
+     * injected by Access itself, and that distinction is what makes the header
+     * trustworthy. A LAN session cookie is different in kind: we minted it, we
+     * store only its hash, and we verify it against our own table, so it is a
+     * bearer token we can actually check rather than one we must take on
+     * trust. Accepting it widens *where* a known user may connect from, never
+     * *who* may connect.
+     *
+     * Neither branch consults the ingress. There is no header that could
+     * honestly answer "did this arrive over the LAN?", because cloudflared
+     * forwards whatever the client sent.
+     */
+    identify: async (headers) => {
+      const assertion = headers.get(ACCESS_JWT_HEADER);
+      const viaCookie = (): Identity | null => (lanEnabled ? identifyFromCookie(db, cfg, headers, Date.now()) : null);
+
+      if (assertion !== null && assertion.trim() !== '') {
+        try {
+          return await verifyAccessToken(assertion, opts);
+        } catch (err) {
+          const session = viaCookie();
+          if (session !== null) return session;
+          throw err;
+        }
+      }
+
+      const session = viaCookie();
+      if (session !== null) return session;
+      // Fall through to the canonical Access failure, so a caller cannot tell
+      // which of the two credentials we were hoping for.
+      return await verifyAccessToken(assertion, opts);
+    },
   };
 }
 

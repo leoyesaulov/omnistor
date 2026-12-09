@@ -60,6 +60,23 @@ export interface MeDTO {
   roots: RootDTO[];
   usage: { bytes: number; quotaBytes: number | null };
   limits: { maxFileSize: number; chunkSize: number };
+  /**
+   * Origin of the direct-LAN ingress, or null when there is no LAN path. The
+   * client compares it against its own origin to decide whether to offer
+   * enrollment — it must not guess from the hostname.
+   */
+  lanBaseUrl: string | null;
+}
+
+/** One enrolled device in the "local access" list. */
+export interface LanSessionDTO {
+  id: string;
+  label: string;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  /** True for the session that authenticated this very request. */
+  current: boolean;
 }
 
 export interface BreadcrumbEntry {

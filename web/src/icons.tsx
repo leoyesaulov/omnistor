@@ -187,3 +187,10 @@ export const IconShield = (p: IconProps) => (
     <path d="M8 1.75 13.25 3.5v4.2c0 3.1-2.2 5.2-5.25 6.55C4.95 12.9 2.75 10.8 2.75 7.7V3.5z" />
   </Svg>
 );
+
+/** The fast local path. A lightning bolt reads as "speed" without needing a label. */
+export const IconBolt = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M9 1.75 3.75 9.25H7.5l-.5 5 5.25-7.5H8.5z" />
+  </Svg>
+);

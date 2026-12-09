@@ -159,6 +159,31 @@ const MIGRATIONS: string[][] = [
     `CREATE INDEX IF NOT EXISTS idx_shares_node ON shares(node_id)`,
     `CREATE INDEX IF NOT EXISTS idx_shares_creator ON shares(created_by)`,
   ],
+  [
+    // The direct-LAN credential. `token_hash` only — never the token — so the
+    // table is not itself a credential store. See src/lan.ts.
+    `CREATE TABLE IF NOT EXISTS lan_enrollments (
+       token_hash BLOB PRIMARY KEY,
+       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       created_at INTEGER NOT NULL,
+       expires_at INTEGER NOT NULL,
+       claimed_at INTEGER
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_lan_enrollments_expires ON lan_enrollments(expires_at)`,
+    // `id` exists so the revocation UI has something opaque to name a device
+    // by; lookups on the hot path still go through the unique hash index.
+    `CREATE TABLE IF NOT EXISTS lan_sessions (
+       id TEXT PRIMARY KEY,
+       token_hash BLOB NOT NULL UNIQUE,
+       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       label TEXT NOT NULL DEFAULT '',
+       created_at INTEGER NOT NULL,
+       last_seen_at INTEGER NOT NULL,
+       expires_at INTEGER NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_lan_sessions_user ON lan_sessions(user_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_lan_sessions_expires ON lan_sessions(expires_at)`,
+  ],
 ];
 
 export function migrate(db: Db): number {

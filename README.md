@@ -2,14 +2,16 @@
 
 A small private file-storage and transfer service for a handful of invited
 people, reachable from anywhere at **https://cloud.omniserv.me**, with no
-ports forwarded and no password database of its own.
+ports forwarded and no password database of its own. From inside the house it
+is also reachable directly at **https://lan.omniserv.me**, which skips the
+round trip to the Cloudflare edge and uploads at local-link speed.
 
 One shared space everyone can browse, plus a private home folder per person.
 Folders, drag-and-drop upload, search/sort/filter, and public expiring share
 links. Authentication is delegated to Cloudflare Access (one-time email PIN);
 the server independently verifies the signed assertion rather than trusting a
-header. Everything runs in two containers; the bytes live on a host directory
-so the data outlives any image.
+header. Everything runs in three containers; the bytes live on a host
+directory so the data outlives any image.
 
 This is a personal service for a few friends, not a product. It is built
 carefully, but it has no multi-tenancy story, no HA, no object storage, and no
@@ -18,56 +20,82 @@ thumbnails, previews or zip-folder downloads.
 - **Runtime** Node 26 (runs TypeScript directly — there is no server build
   step), Hono, `node:sqlite`, `jose`
 - **UI** Preact, bundled by esbuild — the only thing that gets built
-- **Ingress** a `cloudflared` Tunnel container; the app publishes no port at all
+- **Ingress** two of them: a `cloudflared` Tunnel container for anywhere, and a
+  Caddy container for the LAN. The app itself still publishes no port at all.
 
 ---
 
 ## Architecture
 
 ```
-            friends' browsers
-                   │ https://cloud.omniserv.me
-                   ▼
-        ┌──────────────────────────────────────┐
-        │  Cloudflare edge                     │
+            friends' browsers                    browsers in the house
+                   │ https://cloud.omniserv.me            │ https://lan.omniserv.me
+                   ▼                                      │  (router-local DNS -> 192.168.1.x)
+        ┌──────────────────────────────────────┐           │
+        │  Cloudflare edge                     │           │
         │  ├─ Access app  cloud.omniserv.me/*  │  Allow: explicit email list (One-time PIN)
         │  └─ Access app  cloud.omniserv.me/s/*│  Bypass: Everyone  ← public share links
-        └──────────────────┬───────────────────┘
-                           │ signed JWT in Cf-Access-Jwt-Assertion
-┌──────────────────────────┼────────────────────────────────── docker compose ──┐
-│                          ▼                                                    │
-│   ┌─────────────────────────────┐   docker network "omnistor"                 │
-│   │ cloudflared (official img)  │──────────────┐   (NO published ports        │
-│   │ TUNNEL_TOKEN from .env      │              │    anywhere in this stack)   │
-│   └─────────────────────────────┘              ▼                              │
-│                                   ┌──────────────────────────────┐            │
-│                                   │ app: Node 26 + Hono          │            │
-│                                   │ read_only rootfs, caps=none  │            │
-│                                   │ ├─ /api/*  authenticated     │            │
-│                                   │ ├─ /s/*    public, token     │            │
-│                                   │ └─ /       Preact SPA        │            │
-│                                   └──────────────┬───────────────┘            │
-└──────────────────────────────────────────────────┼────────────────────────────┘
-                                                   ▼ bind mount
-                                    /storage/omnistor  (host, owned by omni)
-                                      blobs/<ab>/<cd>/<sha256>   content-addressed bytes
-                                      tmp/<uploadId>.part        chunk staging
-                                      omnistor.db                SQLite (node:sqlite)
+        └──────────────────┬───────────────────┘           │
+                           │ signed JWT in                 │ __Host- session cookie
+                           │ Cf-Access-Jwt-Assertion       │
+┌──────────────────────────┼───────────────────────────────┼─ docker compose ──┐
+│                          ▼                               ▼                   │
+│   ┌─────────────────────────────┐   ┌──────────────────────────────┐         │
+│   │ cloudflared (official img)  │   │ lan-proxy: Caddy + CF DNS    │         │
+│   │ TUNNEL_TOKEN from .env      │   │ TLS via ACME DNS-01          │         │
+│   │ no published ports          │   │ binds LAN_BIND_IP:443 ONLY   │         │
+│   └──────────────┬──────────────┘   └──────────────┬───────────────┘         │
+│                  │   docker network "omnistor"     │                         │
+│                  └────────────────┬────────────────┘                         │
+│                                   ▼                                          │
+│                     ┌──────────────────────────────┐                         │
+│                     │ app: Node 26 + Hono          │  (publishes NO port;    │
+│                     │ read_only rootfs, caps=none  │   both proxies reach it │
+│                     │ ├─ /api/*  authenticated     │   over the bridge only) │
+│                     │ ├─ /s/*    public, token     │                         │
+│                     │ ├─ /lan/*  enrollment handoff│                         │
+│                     │ └─ /       Preact SPA        │                         │
+│                     └──────────────┬───────────────┘                         │
+└────────────────────────────────────┼─────────────────────────────────────────┘
+                                     ▼ bind mount
+                      /storage/omnistor  (host, owned by omni)
+                        blobs/<ab>/<cd>/<sha256>   content-addressed bytes
+                        tmp/<uploadId>.part        chunk staging
+                        omnistor.db                SQLite (node:sqlite)
 ```
 
+**Two ingresses, and neither is trusted for identity.** The app decides who you
+are from a credential it verifies itself — an Access JWT, or a session cookie
+whose hash it holds in SQLite — never from which proxy forwarded the request.
+There is no "this came from the LAN" header, because there could not be an
+honest one: `cloudflared` would forward whatever a remote client chose to send.
+Each proxy also strips the headers only the *other* one is allowed to set.
+
 The app container publishes **no host port**. It is not reachable from the
-host, the LAN or the internet — only `cloudflared` can talk to it, over the
-private Docker network. That is strictly stronger than binding `127.0.0.1`,
-because it removes even local-process access.
+host, the LAN or the internet — only `cloudflared` and `lan-proxy` can talk to
+it, over the private Docker network. That is strictly stronger than binding
+`127.0.0.1`, because it removes even local-process access.
+
+`lan-proxy` is the one container with a published port, and it binds a single
+host address (`LAN_BIND_IP`) rather than `0.0.0.0`, so a VPN or second NIC
+appearing later cannot silently become an ingress. `make verify` asserts both
+halves of that.
 
 ### Why uploads are chunked
 
 Tunnel traffic crosses the Cloudflare edge, which caps a single request body
 at 100 MB on the Free and Pro plans. A plain `multipart/form-data` upload dies
-at 100 MB, so the client splits every file into 16 MiB chunks and `PUT`s them
+at 100 MB, so the client splits every file into 32 MiB chunks and `PUT`s them
 individually. That is the upload path, not a workaround — and it gets
 resumability and parallelism for free. Downloads have no such cap and stream
 normally with HTTP Range.
+
+The chunk size is bounded from *below* by throughput, not just from above by
+Cloudflare: the per-IP limiter allows 20 requests/s, so 16 MiB chunks capped a
+single client at roughly 335 MB/s — right on top of a 2.5 GbE link, with no
+margin. 32 MiB doubles the headroom. It is bounded from above by memory as
+well as by the edge: the server buffers one whole chunk per in-flight chunk,
+so `CHUNK_SIZE x 6` has to fit the app container's `mem_limit`.
 
 ---
 
@@ -158,7 +186,83 @@ Finally, set `CF_ACCESS_TEAM_DOMAIN` in `.env` to your team domain
 (`<team>.cloudflareaccess.com`) — it is the host you get redirected to when
 logging in.
 
-### 5. Start it
+### 5. Set up the fast LAN path — *mostly on your router*
+
+Optional. Leave `LAN_HOSTNAME` empty in `.env` and skip this; everything then
+goes through the tunnel as before. Worth doing if you upload from inside the
+house: the LAN link here is 2.5 GbE, against a residential uplink.
+
+**(a) DNS — the part that surprises people.** `lan.omniserv.me` must resolve to
+the server's LAN address *for clients in the house*. A public A record pointing
+at a private address does **not** reliably work: most home routers strip
+RFC1918 answers out of public zones as DNS rebinding protection — which is
+exactly what happens here. (Addresses below are placeholders; substitute your
+own subnet, router and server addresses.)
+
+```
+$ dig +short @1.1.1.1     192-168-1-50.nip.io    # 192.168.1.50
+$ dig +short @192.168.1.1 192-168-1-50.nip.io    # (nothing - stripped)
+```
+
+Locally-defined names are not filtered, though, which is the way in:
+
+```
+$ dig +short @192.168.1.1 myserver               # 192.168.1.50  (not stripped)
+```
+
+(`myserver` being whatever name the router already knows the box by — its DHCP
+hostname.)
+
+So add a **static DNS / local host entry** on the router mapping
+`lan.omniserv.me` to the server's address, give the server a static lease, and
+confirm from a phone on wifi — not from the server itself:
+
+```
+dig +short @192.168.1.1 lan.omniserv.me            # must print the LAN IP
+```
+
+If your router cannot do host entries but *can* set the DHCP-advertised DNS
+server, run a small resolver (dnsmasq, AdGuard Home) on the server and point
+DHCP at it. Per-device `hosts` files are a last resort — phones do not have one.
+
+**(b) A certificate.** The hostname resolves to a private address, so no CA can
+reach it for an HTTP-01 challenge; the cert is issued over **DNS-01** instead.
+Create a Cloudflare API token (**My Profile → API Tokens → Create Token → Edit
+zone DNS**), scope it to `Zone:DNS:Edit` on `omniserv.me` **only**, and put it
+in `.env` as `CF_DNS_API_TOKEN`. Caddy handles issuance and renewal; the certs
+live in the `omnistor_caddy_data` named volume, which must survive
+`docker compose down` or you will re-issue and hit rate limits.
+
+Plain HTTP is not an option here, for three concrete reasons: `__Host-` cookies
+require `Secure`, `navigator.clipboard` needs a secure context (`http://` to a
+LAN IP is not one — only `localhost` is), and housemates share a wifi segment.
+
+**(c) Port 443 under rootless Docker.** RootlessKit cannot publish a privileged
+port. Once, on the host:
+
+```bash
+echo 'net.ipv4.ip_unprivileged_port_start=443' | sudo tee /etc/sysctl.d/50-omnistor.conf
+sudo sysctl --system
+```
+
+Or skip it: set `LAN_HTTPS_PORT=8443` / `LAN_HTTP_PORT=8080` and use
+`https://lan.omniserv.me:8443`. Cookies are not port-scoped, so nothing about
+the session design changes — but you must then **also** set
+`LAN_BASE_URL=https://lan.omniserv.me:8443` explicitly, because that value is
+what the CSRF origin allowlist is built from and a browser includes the port
+in its `Origin` header. Omit it and every upload or rename returns 403.
+
+**(d) Enrol each device.** Open `https://cloud.omniserv.me`, go to **Fast local
+access**, and press **Enable on this device**. One click per device, per
+person; each housemate does it for themselves and stays their own account.
+
+No Access application is needed for `lan.omniserv.me` — Cloudflare is not in
+that path at all. Share links still point at `cloud.omniserv.me`, which is
+correct: a share link is for someone else. Opening one *on* the LAN works too,
+because `/s/*` is mounted ahead of the auth middleware and authorizes on the
+token alone.
+
+### 6. Start it
 
 ```bash
 make up        # docker compose up -d --build
@@ -177,6 +281,7 @@ Then open https://cloud.omniserv.me. You should get a one-time-PIN prompt.
 | `make logs` / `make ps` | follow logs / show status and published ports (expected: none) |
 | `make rebuild` | `--no-cache --pull` rebuild and recreate |
 | `make verify` | run every isolation check |
+| `make lan-check` | re-check just the LAN ingress (DNS, TLS, app still unreachable) |
 | `make test` / `make typecheck` / `make build-web` | host-side dev loop |
 
 ---
@@ -193,7 +298,10 @@ re-derives identity itself from the `Cf-Access-Jwt-Assertion` header:
 signature verified against the team JWKS (matching on `kid`, so Cloudflare's
 six-weekly key rotation is automatic), `algorithms` pinned to `RS256`, `aud`
 matched against our exact AUD tag, `iss` matched against the team domain, and
-`exp`/`nbf`/`iat` checked. The `CF_Authorization` cookie is never read.
+`exp`/`nbf`/`iat` checked. Cloudflare's own `CF_Authorization` cookie is still
+never read: a cookie is attached by the browser on any navigation, whereas the
+header is injected by Access itself, and that is exactly what makes the header
+trustworthy.
 
 Pinning `aud` is what stops a valid token minted for *a different, less
 protected app in the same Zero Trust team* from being replayed here; pinning
@@ -202,6 +310,44 @@ protected app in the same Zero Trust team* from being replayed here; pinning
 On top of that there is a server-side `ALLOWED_EMAILS` allowlist, independent
 of the Access policy. If the Access policy is ever accidentally widened — to a
 whole domain, say — the app still admits only the listed addresses.
+
+#### The second credential: LAN sessions
+
+Cloudflare Access cannot vouch for a request that never crossed the Cloudflare
+edge, so the LAN path needs a credential of its own. It is bootstrapped *from*
+Access rather than being a parallel way in:
+
+1. Signed in at `cloud.omniserv.me`, you pick **Fast local access → Enable on
+   this device**. The server mints a single-use handoff token, good for 120
+   seconds, and stores only its SHA-256.
+2. The browser navigates to `https://lan.omniserv.me/lan/claim?t=…`. That
+   endpoint burns the token — single-use enforced by `WHERE claimed_at IS NULL`
+   on the update itself, so two concurrent claims cannot both win — and sets a
+   session cookie.
+3. The cookie is named `__Host-omnistor_sess`, which makes `Secure`, `Path=/`
+   and the *absence* of a `Domain` attribute invariants the browser enforces
+   rather than properties of our own correctness. Being host-scoped, it is
+   never sent to `cloud.omniserv.me`, so a LAN session cannot be replayed from
+   outside the house to bypass an Access policy.
+
+The token that travelled through a URL is never the long-lived credential: the
+claim mints a fresh one. Only hashes are stored, so the table is not itself a
+credential store, and revocation is a `DELETE`.
+
+Crucially, **`ALLOWED_EMAILS` is re-checked on every cookie request**, not just
+at enrollment — the same independence `verifyAccessToken` has. Removing an
+address from `.env` and restarting kills that person's LAN sessions too, so the
+allowlist remains the one revocation lever that works without touching the
+Cloudflare dashboard.
+
+Separate hostnames rather than split-horizon DNS on one name, deliberately:
+`cloud.omniserv.me` always resolves to the real edge, so an expired Access
+session can still be renewed from home. Pointing one hostname at both would
+make re-authentication impossible precisely when you are inside the house.
+
+A LAN-only deployment (`LAN_BASE_URL` set, Access not configured) is refused
+outright under `NODE_ENV=production`: enrollment starts from an
+Access-authenticated request, so there would be no way to admit a first device.
 
 The local-development bypass (`DEV_BYPASS_EMAIL`) refuses to initialize when
 `NODE_ENV=production`, and both the image and `docker-compose.yml` set that,
@@ -337,7 +483,7 @@ share or deleting the file kills the link instantly.
 - The counter is "requests served", not "complete transfers". A cancelled
   download still counts.
 
-### Accepted tradeoff, stated plainly
+### Accepted tradeoffs, stated plainly
 
 The app container has outbound internet access, which it needs to fetch the
 Access JWKS. A fully egress-locked app network would mean proxying JWKS
@@ -345,6 +491,24 @@ through another container for little real gain, so it is not done here. If you
 later want it, the hook is an `internal: true` network plus a tiny egress
 proxy. Until then: a compromise of the app process could phone home. That is
 the honest state of it.
+
+`lan-proxy` is a **self-built image**, which is the one place the
+"pinned upstream images only" rule is relaxed. The ACME DNS-01 challenge needs
+the `caddy-dns/cloudflare` provider, which is not in the official Caddy image,
+and DNS-01 is not optional: the LAN hostname resolves to a private address no
+CA can ever reach for HTTP-01. Both build stages are pinned by digest and the
+plugin by module version, and the build fails if the provider is missing from
+`caddy list-modules`. Bounded, but not zero.
+
+`lan-proxy` also keeps **one capability**, `NET_BIND_SERVICE`, because
+`cap_drop: [ALL]` otherwise prevents binding 443 inside its own network
+namespace. And because Docker here is rootless, publishing 443 at all needs a
+host sysctl (below). Using `8443` avoids both, at the cost of a port in the URL.
+
+The LAN path trades a little revocation latency for working offline: a session
+is checked against SQLite with no network call, so the LAN address keeps
+working when the internet is down. The flip side is that a device stays
+enrolled until it is revoked or expires.
 
 ---
 
@@ -389,9 +553,16 @@ Notes:
 
 1. the compose file names exactly one `/storage` bind source and never bare
    `/storage`; the Docker socket appears nowhere
-2. no published ports anywhere in the stack
-3. `curl http://127.0.0.1:8787/healthz` from the host **fails**, while
-   `/healthz` answers from inside the container
+2. against the **resolved** compose config (not its text, so no default or
+   interpolation can hide a binding): no service except `lan-proxy` publishes
+   a port, every `lan-proxy` port binds a specific `host_ip`, and `lan-proxy`
+   receives only the two environment values it needs
+3. `curl http://127.0.0.1:8787/healthz` and
+   `curl http://$LAN_BIND_IP:8787/healthz` from the host both **fail** — the
+   app is reachable from neither — while `/healthz` answers from inside the
+   container; `lan-proxy` does not answer on loopback; and
+   `curl https://lan.omniserv.me/healthz` succeeds **without `-k`**, which is
+   what catches a failed DNS-01 renewal before a browser does
 4. the container runs as uid 0 while `/storage/omnistor` is owned by host uid
    1000 — i.e. the rootless mapping is intact
 5. `touch /` inside the container fails (read-only rootfs)
@@ -460,10 +631,28 @@ The `/s/*` Bypass application is missing, or it is less specific than the
 gated one. Re-check step 4(b): the domain must be `cloud.omniserv.me` with
 path `s/*` and policy Bypass/Everyone.
 
-**Uploads fail at exactly 100 MB**
+**Uploads fail at exactly 100 MB through `cloud.omniserv.me`**
 Something is sending the file in one request — `CHUNK_SIZE` was raised above
-the edge cap, or the SPA bundle is stale. Lower `CHUNK_SIZE` back to 16 MiB
-and `make rebuild`.
+the edge cap, or the SPA bundle is stale. Put `CHUNK_SIZE` back to 32 MiB and
+`make rebuild`. Note this affects the tunnel only; the LAN path has no such
+cap, so "works locally, fails remotely" is the signature.
+
+**Uploads fail on the LAN but work through the tunnel**
+`CHUNK_SIZE` is above the Caddyfile's `request_body max_size`, so the proxy
+rejects each chunk before the app sees it. Keep `max_size` above `CHUNK_SIZE`.
+
+**`https://lan.omniserv.me` does not resolve, or the certificate is untrusted**
+Run `make lan-check`. If DNS is the problem, the router's static entry is
+missing or its firmware update dropped it — see step 5(a), and remember to
+test from a phone, since the server itself may answer from its own `hosts`.
+If DNS is fine but TLS is not, the DNS-01 token is wrong or expired: check
+`docker compose logs lan-proxy` for the ACME failure.
+
+**"This device is not set up for local access yet"**
+Expected on a browser that has never enrolled, or one whose session was
+revoked or expired. Open `cloud.omniserv.me` and enable it again. The same
+message appears if the account was removed from `ALLOWED_EMAILS`, which is
+deliberate: the allowlist is re-checked on every request.
 
 **Uploads rejected with a disk-space error**
 Free space on `/storage` fell below `MIN_FREE_BYTES`. That guard exists so a

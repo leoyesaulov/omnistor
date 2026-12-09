@@ -11,6 +11,7 @@ import type {
   CompleteUploadResponse,
   CreateShareRequest,
   CreateUploadRequest,
+  LanSessionDTO,
   ListingDTO,
   MeDTO,
   NodeDTO,
@@ -272,6 +273,34 @@ export const api = {
     return request<void>(`/api/shares/${encodeURIComponent(token)}`, { method: 'DELETE' });
   },
 
+  /* ---- fast local access ---- */
+
+  /**
+   * Mints a single-use handoff and returns the URL to navigate to. Must be a
+   * real navigation to the LAN origin: that is what lets the LAN origin set a
+   * cookie of its own, which it could never do from a cross-origin fetch.
+   */
+  async createLanSession(): Promise<{ handoffUrl: string }> {
+    return request<{ handoffUrl: string }>('/api/lan/sessions', { method: 'POST', json: {} });
+  },
+
+  async listLanSessions(signal?: AbortSignal): Promise<LanSessionDTO[]> {
+    const raw = await request<{ sessions?: unknown }>('/api/lan/sessions', { signal });
+    return asList<LanSessionDTO>(raw?.sessions ?? []);
+  },
+
+  revokeLanSession(id: string): Promise<void> {
+    return request<void>(`/api/lan/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  /**
+   * Unauthenticated, and deliberately uninformative: it exists so a device
+   * that is NOT enrolled can still be told where to go and enrol.
+   */
+  lanBootstrap(): Promise<{ publicBaseUrl: string }> {
+    return request<{ publicBaseUrl: string }>('/lan/bootstrap');
+  },
+
   /* ---- chunked upload protocol ---- */
 
   createUpload(req: CreateUploadRequest): Promise<UploadTicketDTO> {
@@ -348,7 +377,10 @@ export interface StoredTicket {
 
 const TICKET_KEY = 'omnistor.uploads.v1';
 const TICKET_TTL_MS = 24 * 3600 * 1000; // server sweeps abandoned staging after 24h
-const CHUNK_CONCURRENCY = 3;
+// Six in flight saturates a 2.5 GbE LAN link without pushing the server's
+// in-RAM chunk buffers past its memory limit; FILE_CONCURRENCY stays at 1 so
+// that ceiling does not multiply per file.
+const CHUNK_CONCURRENCY = 6;
 const FILE_CONCURRENCY = 1;
 const CHUNK_ATTEMPTS = 4;
 

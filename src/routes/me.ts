@@ -22,6 +22,7 @@ export function meRoutes(ctx: AppCtx): Hono<AuthEnv> {
         maxFileSize: ctx.cfg.maxFileSize,
         chunkSize: ctx.cfg.chunkSize,
       },
+      lanBaseUrl: ctx.cfg.lanBaseUrl,
     };
     return c.json(body);
   });

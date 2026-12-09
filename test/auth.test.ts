@@ -5,7 +5,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
-import { verifyAccessToken, type AccessVerifyOptions } from '../src/auth.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { createAuthenticator, verifyAccessToken, type AccessVerifyOptions } from '../src/auth.ts';
+import type { Db } from '../src/db.ts';
 import { ConfigError, loadConfig, normalizeEmail } from '../src/config.ts';
 import { ApiError } from '../src/http.ts';
 
@@ -232,4 +234,72 @@ test('nonsense sizes and ports are rejected rather than defaulted', () => {
 test('blank PER_USER_QUOTA_BYTES means unlimited', () => {
   assert.equal(loadConfig({ PER_USER_QUOTA_BYTES: '', DATA_DIR: '/tmp/none' }).perUserQuotaBytes, null);
   assert.equal(loadConfig({ PER_USER_QUOTA_BYTES: '2GiB', DATA_DIR: '/tmp/none' }).perUserQuotaBytes, 2 * 1024 ** 3);
+});
+
+/* ---------- which credentials the authenticator will accept ---------- */
+
+const LAN_ORIGIN = 'https://lan.example.test';
+const ACCESS_ENV = {
+  CF_ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com',
+  CF_ACCESS_AUD: AUD,
+};
+
+/** `identify` is never called in these, so a scratch DB is enough. */
+function scratchDb(): Db {
+  return new DatabaseSync(':memory:');
+}
+
+test('a LAN ingress alongside Access reports both credentials', () => {
+  const cfg = loadConfig({ ...ACCESS_ENV, LAN_BASE_URL: LAN_ORIGIN, ALLOWED_EMAILS: EMAIL });
+  assert.equal(createAuthenticator(cfg, scratchDb()).mode, 'access+lan');
+});
+
+test('Access alone is still plain access mode', () => {
+  const cfg = loadConfig({ ...ACCESS_ENV, ALLOWED_EMAILS: EMAIL });
+  assert.equal(createAuthenticator(cfg, scratchDb()).mode, 'access');
+});
+
+test('a LAN ingress alone is enough to serve, but only outside production', () => {
+  const cfg = loadConfig({ LAN_BASE_URL: LAN_ORIGIN, ALLOWED_EMAILS: EMAIL });
+  assert.equal(createAuthenticator(cfg, scratchDb()).mode, 'lan');
+});
+
+test('neither Access nor a LAN ingress nor a bypass refuses to serve', () => {
+  const cfg = loadConfig({ ALLOWED_EMAILS: EMAIL });
+  assert.throws(
+    () => createAuthenticator(cfg, scratchDb()),
+    /refusing to serve unauthenticated/,
+  );
+});
+
+test('a production deployment with only a LAN ingress is refused', () => {
+  // Enrollment is bootstrapped from an Access-authenticated request, so this
+  // configuration could never admit a first device.
+  const cfg = {
+    ...loadConfig({ LAN_BASE_URL: LAN_ORIGIN, ALLOWED_EMAILS: EMAIL }),
+    isProduction: true,
+  };
+  assert.throws(
+    () => createAuthenticator(cfg, scratchDb()),
+    /no way to enrol a first device/,
+  );
+});
+
+test('LAN_BASE_URL must be https or startup fails', () => {
+  // A __Host- cookie cannot be set over plain HTTP, so the session would
+  // silently never stick.
+  assert.throws(
+    () => loadConfig({ ...ACCESS_ENV, LAN_BASE_URL: 'http://lan.example.test', ALLOWED_EMAILS: EMAIL }),
+    (err: unknown) => err instanceof ConfigError && err.problems.some((p) => /LAN_BASE_URL must be https/.test(p)),
+  );
+});
+
+test('both served origins are trusted, and nothing else is', () => {
+  const cfg = loadConfig({
+    ...ACCESS_ENV,
+    PUBLIC_BASE_URL: 'https://cloud.example.test',
+    LAN_BASE_URL: LAN_ORIGIN,
+    ALLOWED_EMAILS: EMAIL,
+  });
+  assert.deepEqual(cfg.trustedOrigins, new Set(['https://cloud.example.test', LAN_ORIGIN]));
 });

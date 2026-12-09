@@ -21,6 +21,7 @@ import type { Row } from './FileTable.tsx';
 import { formatBytes, percent } from './format.ts';
 import {
   IconAlert,
+  IconBolt,
   IconCheck,
   IconClose,
   IconFolderPlus,
@@ -32,6 +33,7 @@ import {
   IconUpload,
   IconUsers,
 } from './icons.tsx';
+import { LocalAccessView } from './LocalAccessView.tsx';
 import { MoveDialog } from './MoveDialog.tsx';
 import { ConfirmDialog, PromptDialog } from './prompts.tsx';
 import { ShareDialog } from './ShareDialog.tsx';
@@ -73,8 +75,10 @@ function loadSort(): { field: SortField; dir: SortDir } {
 export function App() {
   const [me, setMe] = useState<MeDTO | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
+  /** Where to go and enrol, when this origin has no session for us. */
+  const [enrolAt, setEnrolAt] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'files' | 'shares'>('files');
+  const [tab, setTab] = useState<'files' | 'shares' | 'local'>('files');
   const [folderId, setFolderId] = useState<string | null>(null);
   const [listing, setListing] = useState<ListingDTO | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -114,6 +118,20 @@ export function App() {
       })
       .catch((err: unknown) => {
         setBootError(reportError(err, 'Could not load your account').message);
+        // A 401 here almost always means one thing: this is the LAN address and
+        // the browser is not enrolled on it. Cloudflare would have handled an
+        // unauthenticated visitor at the public address long before this code
+        // ran, so there is no point offering the hint there.
+        const status = (err as { status?: number } | null)?.status;
+        if (status !== 401 && status !== 403) return;
+        api
+          .lanBootstrap()
+          .then(({ publicBaseUrl }) => {
+            if (publicBaseUrl && publicBaseUrl !== window.location.origin) setEnrolAt(publicBaseUrl);
+          })
+          .catch(() => {
+            /* No LAN ingress configured, so there is nothing to suggest. */
+          });
       });
   }, []);
 
@@ -335,7 +353,16 @@ export function App() {
   if (bootError) {
     return (
       <div class="boot">
-        <ErrorPanel message={bootError} onRetry={() => window.location.reload()} />
+        {enrolAt ? (
+          <ErrorPanel
+            message={
+              'This device is not set up for local access yet. Open Omnistor at ' +
+              `${enrolAt} and choose "Enable fast local access", then come back here.`
+            }
+          />
+        ) : (
+          <ErrorPanel message={bootError} onRetry={() => window.location.reload()} />
+        )}
       </div>
     );
   }
@@ -364,6 +391,10 @@ export function App() {
           setTab('shares');
           setDrawer(false);
         }}
+        onLocal={() => {
+          setTab('local');
+          setDrawer(false);
+        }}
       />
 
       <main class="main">
@@ -381,6 +412,8 @@ export function App() {
           <div class="topbar-path">
             {tab === 'shares' ? (
               <span class="crumb current">Share links</span>
+            ) : tab === 'local' ? (
+              <span class="crumb current">Fast local access</span>
             ) : query ? (
               <span class="crumb current">Search results</span>
             ) : (
@@ -455,6 +488,8 @@ export function App() {
         <div class="content">
           {tab === 'shares' ? (
             <SharesView />
+          ) : tab === 'local' ? (
+            <LocalAccessView me={me} />
           ) : (
             <>
               {listError && !query ? (
@@ -618,14 +653,16 @@ function Sidebar({
   onClose,
   onPickRoot,
   onShares,
+  onLocal,
 }: {
   me: MeDTO;
   activeRoot: string | null;
-  tab: 'files' | 'shares';
+  tab: 'files' | 'shares' | 'local';
   open: boolean;
   onClose: () => void;
   onPickRoot: (id: string) => void;
   onShares: () => void;
+  onLocal: () => void;
 }) {
   const quota = me.usage.quotaBytes;
   return (
@@ -680,6 +717,23 @@ function Sidebar({
             <span class="nav-text">
               <span class="nav-label">Share links</span>
               <span class="nav-sub">Links you created</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class={tab === 'local' ? 'nav-item active' : 'nav-item'}
+            aria-current={tab === 'local' ? 'page' : undefined}
+            onClick={onLocal}
+          >
+            <span class="nav-icon">
+              <IconBolt />
+            </span>
+            <span class="nav-text">
+              <span class="nav-label">Fast local access</span>
+              <span class="nav-sub truncate">
+                {me.lanBaseUrl === null ? 'Not configured' : 'Upload at local speed'}
+              </span>
             </span>
           </button>
         </nav>

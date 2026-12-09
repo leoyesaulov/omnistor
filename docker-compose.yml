@@ -1,15 +1,24 @@
 # ---------------------------------------------------------------------------
 # Omnistor — Docker Compose stack.
 #
-# Two containers on one private bridge network:
+# Three containers on one private bridge network:
 #   app         Node 26 + Hono, no published ports at all
-#   cloudflared Cloudflare Tunnel connector — the ONLY ingress
+#   cloudflared Cloudflare Tunnel connector — the remote ingress
+#   lan-proxy   Caddy, TLS for the LAN hostname — the local ingress
+#
+# Two ingresses, and neither is trusted for identity: the app verifies an
+# Access JWT or its own session cookie itself, so no header has to be believed
+# about where a request came from (see src/auth.ts).
 #
 # Deliberate absences, each load-bearing:
-#   * no `ports:` anywhere          -> the app is unreachable from the host,
-#                                      the LAN and the internet. Strictly
-#                                      stronger than binding 127.0.0.1,
-#                                      because even local processes are out.
+#   * `ports:` on lan-proxy ONLY    -> the app container is still unreachable
+#                                      from the host, the LAN and the internet;
+#                                      only Caddy and cloudflared can speak to
+#                                      it, over the private bridge. And
+#                                      lan-proxy binds a specific LAN address,
+#                                      never 0.0.0.0, so a VPN or secondary
+#                                      interface appearing later does not
+#                                      silently become an ingress.
 #   * no /var/run/docker.sock       -> mounting the docker socket would be
 #                                      equivalent to handing over the host.
 #   * no bind mount of /storage     -> only /storage/omnistor is mounted, so
@@ -70,6 +79,18 @@ services:
       # filesystem device id recorded in it. Guards against the `nofail`
       # fstab entry silently leaving us writing to the 52G root partition.
       REQUIRE_VOLUME_SENTINEL: "1"
+      # Derived from the single hostname variable so the origin the app trusts
+      # and the origin Caddy serves a certificate for cannot drift apart. `:+`
+      # rather than a bare substitution: an empty LAN_HOSTNAME yields an empty
+      # value, which the app reads as "no LAN path", instead of the bare
+      # "https://" that would be a confusing startup error.
+      #
+      # An explicit LAN_BASE_URL in .env overrides the derivation, which is
+      # REQUIRED when LAN_HTTPS_PORT is not 443: this value is what the CSRF
+      # origin allowlist is built from, and a browser's Origin header includes
+      # the port. Derive-without-port plus a :8443 URL would 403 every
+      # mutation.
+      LAN_BASE_URL: ${LAN_BASE_URL:-${LAN_HOSTNAME:+https://${LAN_HOSTNAME}}}
 
     volumes:
       # Long syntax on purpose: `create_host_path: false` makes Compose refuse
@@ -157,6 +178,75 @@ services:
         max-file: "3"
 
     networks: [omnistor]
+
+  lan-proxy:
+    # Self-built: the ACME DNS-01 challenge needs a plugin the official image
+    # does not carry. Both base images are digest-pinned inside the Dockerfile.
+    build:
+      context: ./deploy/caddy
+      dockerfile: Dockerfile
+    image: omnistor-lan-proxy:local
+    restart: unless-stopped
+
+    # The ONLY published ports in the stack, and deliberately bound to one
+    # address rather than 0.0.0.0. Port 80 is here solely so a plain-HTTP
+    # request gets redirected instead of hanging; no traffic is served on it.
+    #
+    # Rootless Docker cannot publish a privileged port, so the host needs
+    #     net.ipv4.ip_unprivileged_port_start=443
+    # persisted in /etc/sysctl.d/. Without it, set LAN_HTTPS_PORT=8443 (and
+    # LAN_HTTP_PORT=8080) in .env and put the port in LAN_HOSTNAME's URL.
+    ports:
+      - "${LAN_BIND_IP:?LAN_BIND_IP must be set in .env}:${LAN_HTTPS_PORT:-443}:443"
+      - "${LAN_BIND_IP}:${LAN_HTTP_PORT:-80}:80"
+
+    # Deliberately NO `env_file:`, same reasoning as cloudflared. This
+    # container needs a DNS token and a hostname; it never sees CF_ACCESS_AUD,
+    # TUNNEL_TOKEN or anything else the app is configured with.
+    environment:
+      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:?CF_DNS_API_TOKEN must be set in .env}
+      LAN_HOSTNAME: ${LAN_HOSTNAME:?LAN_HOSTNAME must be set in .env}
+
+    # Same hardening as the rest of the stack, with one exception: binding
+    # 443 inside the container's own netns needs this single capability back.
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+
+    volumes:
+      # Named volumes, NOT binds under /storage: deploy/verify.sh asserts that
+      # /storage/omnistor is the one and only host path in this file, and the
+      # certificate store has no business living in the data partition.
+      # Losing caddy_data means re-issuing certificates and hitting Let's
+      # Encrypt rate limits, so it must survive `docker compose down`.
+      - caddy_data:/data
+      - caddy_config:/config
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+
+    depends_on:
+      - app
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    networks: [omnistor]
+
+volumes:
+  caddy_data:
+    name: omnistor_caddy_data
+  caddy_config:
+    name: omnistor_caddy_config
 
 networks:
   omnistor:

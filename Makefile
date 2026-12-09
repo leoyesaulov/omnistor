@@ -66,3 +66,6 @@ build-web: ## build the Preact bundle into web/dist (the only build step)
 
 verify: ## run the isolation checks (ports, rootfs, /data, /storage, sanos)
 	@deploy/verify.sh
+
+lan-check: ## re-check just the LAN ingress (DNS, TLS, and that the app stays unreachable)
+	@LAN_CHECK_ONLY=1 deploy/verify.sh

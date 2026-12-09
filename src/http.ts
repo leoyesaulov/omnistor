@@ -5,6 +5,7 @@
  */
 import type { Context, MiddlewareHandler } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import type { Config } from './config.ts';
 import type { ApiErrorBody, ApiErrorCode } from './types.ts';
 
 const STATUS_FOR_CODE: Record<ApiErrorCode, ContentfulStatusCode> = {
@@ -239,40 +240,93 @@ export function downloadHeaders(name: string): Record<string, string> {
 /* ---------- CSRF ---------- */
 
 const FORBIDDEN_BODY_TYPES = ['multipart/form-data', 'application/x-www-form-urlencoded'];
+const ALLOWED_BODY_TYPES = ['application/json', 'application/octet-stream'];
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /**
- * Access sets a cookie, so a cross-site request would carry it. The only
- * content types a cross-origin HTML form can send without a preflight we would
- * have to honour are the two rejected here; combined with "no mutation via
- * GET" and no CORS headers at all, that closes CSRF without a token.
+ * CSRF, without a token.
+ *
+ * Every ingress presents an ambient credential: Access sets `CF_Authorization`
+ * at the edge and converts it into the JWT header, and the LAN path carries its
+ * own session cookie. So a cross-site request would arrive already
+ * authenticated, and each mutating request has to prove it originated from an
+ * origin we serve. Three independent checks do that, and none of them depends
+ * on which ingress the request came through:
+ *
+ *  1. An allowlisted `Content-Type` on `POST`. An empty one used to pass, which
+ *     let a cross-origin `fetch(url, {method:'POST', mode:'no-cors'})` through
+ *     as a simple request — no preflight to answer, no `Content-Type` to
+ *     reject — and reach bodyless endpoints such as
+ *     `POST /api/uploads/:id/complete`. `PUT`/`PATCH`/`DELETE` may still omit
+ *     the header: they can never be simple cross-origin requests, so a forged
+ *     one always faces a preflight we never answer.
+ *  2. A present `Origin` must be one of ours. An allowlist, not a comparison
+ *     with `Host`, because which `Host` reaches the app is a property of the
+ *     proxy in front of it rather than of the request.
+ *  3. With neither `Origin` nor `Sec-Fetch-Site` we fail closed. Browsers have
+ *     sent `Origin` on every non-GET fetch/XHR for years, so the only callers
+ *     refused are non-browsers — which hold no ambient credential to abuse.
  */
-export function bodyTypeGuard(): MiddlewareHandler {
+export function bodyTypeGuard(cfg: Config): MiddlewareHandler {
   return async (c, next) => {
-    if (!SAFE_METHODS.has(c.req.method)) {
+    const unsafe = !SAFE_METHODS.has(c.req.method);
+
+    if (unsafe) {
       const ct = ((c.req.header('content-type') ?? '').toLowerCase().split(';')[0] ?? '').trim();
       if (FORBIDDEN_BODY_TYPES.includes(ct)) {
         return c.json(errorBody('invalid', `content-type ${ct} is not accepted`), 415);
       }
-      if (ct !== '' && ct !== 'application/json' && ct !== 'application/octet-stream') {
+      if (ct === '' && c.req.method === 'POST') {
+        return c.json(errorBody('invalid', 'POST requires an explicit content-type'), 415);
+      }
+      if (ct !== '' && !ALLOWED_BODY_TYPES.includes(ct)) {
         return c.json(errorBody('invalid', `content-type ${ct} is not accepted`), 415);
       }
     }
+
+    // Deliberately every method, safe ones included: a cross-site GET of a
+    // download URL leaks a file just as effectively as a cross-site POST.
     const site = c.req.header('sec-fetch-site');
     if (site !== undefined && site !== 'same-origin' && site !== 'none') {
       return c.json(errorBody('forbidden', 'cross-site requests are not accepted'), 403);
     }
+
+    if (unsafe) {
+      const origin = c.req.header('origin');
+      const originTrusted = origin !== undefined && cfg.trustedOrigins.has(origin);
+      if (origin !== undefined && !originTrusted) {
+        return c.json(errorBody('forbidden', 'cross-site requests are not accepted'), 403);
+      }
+      // Safe methods keep tolerating both headers being absent, because a
+      // plain `curl` GET is a legitimate way to fetch a download URL. A
+      // mutating call has no such excuse.
+      if (site === undefined && !originTrusted) {
+        return c.json(errorBody('forbidden', 'a same-origin Origin or Sec-Fetch-Site header is required'), 403);
+      }
+    }
+
     await next();
   };
 }
 
 /* ---------- rate limiting ---------- */
 
+/**
+ * The peer address, for rate-limit keying only.
+ *
+ * This is the one place that must trust the ingress, because only the proxy
+ * holding the socket knows who the peer is. Both of ours sanitize first: the
+ * Cloudflare edge overwrites `CF-Connecting-IP` unconditionally, and the LAN
+ * proxy overwrites `X-Forwarded-For` with the socket peer and strips
+ * `CF-Connecting-IP`. `X-Real-IP` is no longer consulted at all — nothing in
+ * the stack sets it, so trusting it only ever meant trusting the caller; it
+ * was harmless purely because `CF-Connecting-IP` always won ahead of it.
+ */
 export function clientIp(c: Context): string {
-  const forwarded = (c.req.header('x-forwarded-for') ?? '').split(',')[0]?.trim();
-  return c.req.header('cf-connecting-ip')
-    ?? c.req.header('x-real-ip')
-    ?? (forwarded !== undefined && forwarded !== '' ? forwarded : 'unknown');
+  const cf = (c.req.header('cf-connecting-ip') ?? '').trim();
+  if (cf !== '') return cf;
+  const forwarded = ((c.req.header('x-forwarded-for') ?? '').split(',')[0] ?? '').trim();
+  return forwarded !== '' ? forwarded : 'unknown';
 }
 
 export interface RateLimitOptions {
@@ -391,6 +445,10 @@ export function optionalInt(value: unknown, what: string, min: number, max: numb
 export function redactPath(pathname: string): string {
   return pathname
     .replace(/\/(api\/shares|s)\/[A-Za-z0-9_-]{8,}/g, '/$1/:token')
+    // The LAN handoff token rides in a query parameter. Callers pass a bare
+    // pathname today, so this is belt and braces against a future one that
+    // passes path + search and quietly turns the log into a credential store.
+    .replace(/([?&]t=)[A-Za-z0-9_-]+/g, '$1:token')
     .slice(0, 300);
 }
 

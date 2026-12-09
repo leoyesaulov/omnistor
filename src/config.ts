@@ -31,6 +31,19 @@ export interface Config {
   adminEmails: Set<string>;
 
   publicBaseUrl: string;
+  /**
+   * Origin of the direct-LAN ingress, or `null` when there is no LAN path and
+   * cloudflared is the only way in.
+   */
+  lanBaseUrl: string | null;
+  /**
+   * Origins accepted as the `Origin` of a mutating request. Derived from the
+   * base URLs above rather than configured separately, so the CSRF allowlist
+   * cannot drift from the origins actually served.
+   */
+  trustedOrigins: Set<string>;
+  /** Sliding lifetime of a LAN session, in days. */
+  lanSessionTtlDays: number;
 
   maxFileSize: number;
   perUserQuotaBytes: number | null;
@@ -161,17 +174,47 @@ export function loadConfig(env: Env = process.env): Config {
   // Make `DEV_BYPASS_EMAIL` usable without also editing the allowlist.
   if (devBypassEmail !== null && allowedEmails.size > 0) allowedEmails.add(devBypassEmail);
 
+  /** Absolute http(s), normalized to origin + path with no trailing slash. */
+  function normalizeBaseUrl(name: string, raw: string): string | null {
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
+      return u.origin + u.pathname.replace(/\/+$/, '');
+    } catch {
+      problems.push(`${name} must be an absolute http(s) URL, got ${JSON.stringify(raw)}`);
+      return null;
+    }
+  }
+
   let publicBaseUrl = (env.PUBLIC_BASE_URL ?? '').trim();
   if (publicBaseUrl === '') {
     publicBaseUrl = `http://127.0.0.1:${port}`;
   } else {
-    try {
-      const u = new URL(publicBaseUrl);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('scheme');
-      publicBaseUrl = u.origin + u.pathname.replace(/\/+$/, '');
-    } catch {
-      problems.push(`PUBLIC_BASE_URL must be an absolute http(s) URL, got ${JSON.stringify(publicBaseUrl)}`);
+    // Keep the raw value on failure; `problems` is already non-empty so we
+    // throw before anyone can read it.
+    publicBaseUrl = normalizeBaseUrl('PUBLIC_BASE_URL', publicBaseUrl) ?? publicBaseUrl;
+  }
+
+  // The direct-LAN ingress. Unset is the default and means cloudflared stays
+  // the only way in.
+  const lanRaw = (env.LAN_BASE_URL ?? '').trim();
+  let lanBaseUrl: string | null = null;
+  if (lanRaw !== '') {
+    lanBaseUrl = normalizeBaseUrl('LAN_BASE_URL', lanRaw);
+    // A `__Host-` cookie requires `Secure`, which a browser will not honour on
+    // a plain-HTTP origin: the LAN session would silently never stick. Refuse
+    // at startup rather than ship a login that does nothing.
+    if (lanBaseUrl !== null && new URL(lanBaseUrl).protocol !== 'https:') {
+      problems.push(`LAN_BASE_URL must be https, got ${JSON.stringify(lanRaw)} (a __Host- session cookie cannot be set over plain HTTP)`);
     }
+  }
+
+  let lanSessionTtlDays = 30;
+  const ttlRaw = (env.LAN_SESSION_TTL_DAYS ?? '').trim();
+  if (ttlRaw !== '') {
+    const v = Number(ttlRaw);
+    if (!Number.isInteger(v) || v < 1 || v > 400) problems.push('LAN_SESSION_TTL_DAYS must be an integer 1-400');
+    else lanSessionTtlDays = v;
   }
 
   function size(name: string, fallback: number, min: number, max: number): number {
@@ -185,9 +228,16 @@ export function loadConfig(env: Env = process.env): Config {
 
   const maxFileSize = size('MAX_FILE_SIZE', 50 * GiB, 1, 1024 * GiB);
   const minFreeBytes = size('MIN_FREE_BYTES', 5 * GiB, 0, 1024 * GiB);
-  // The Cloudflare edge caps a request body at 100 MB, so a chunk must stay
-  // comfortably under it or uploads break in production only.
-  const chunkSize = size('CHUNK_SIZE', 16 * MiB, 64 * KiB, 95 * MiB);
+  // Two independent ceilings, and the lower one is not the obvious one:
+  //   * the Cloudflare edge caps a request body at 100 MB, so a chunk over
+  //     that breaks uploads through the tunnel and only through the tunnel;
+  //   * routes/uploads.ts buffers a whole chunk in memory before its
+  //     positional write, so chunk x CHUNK_CONCURRENCY has to fit the
+  //     container's mem_limit.
+  // 32 MiB keeps the per-request rate limiter from becoming the bottleneck on
+  // a fast LAN link (20 req/s x 32 MiB is well clear of 2.5 GbE) while 6
+  // concurrent chunks still only reach ~192 MiB in flight.
+  const chunkSize = size('CHUNK_SIZE', 32 * MiB, 64 * KiB, 95 * MiB);
 
   let perUserQuotaBytes: number | null = null;
   const quotaRaw = (env.PER_USER_QUOTA_BYTES ?? '').trim();
@@ -209,6 +259,11 @@ export function loadConfig(env: Env = process.env): Config {
 
   const webDir = path.resolve((env.WEB_DIR ?? '').trim() || path.join(import.meta.dirname, '..', 'web', 'dist'));
 
+  // Derived, never configured: every origin we serve is an origin we trust as
+  // the `Origin` of our own mutating requests, and nothing else is.
+  const trustedOrigins = new Set<string>([new URL(publicBaseUrl).origin]);
+  if (lanBaseUrl !== null) trustedOrigins.add(new URL(lanBaseUrl).origin);
+
   return {
     nodeEnv,
     isProduction,
@@ -227,6 +282,9 @@ export function loadConfig(env: Env = process.env): Config {
     allowedEmails,
     adminEmails,
     publicBaseUrl,
+    lanBaseUrl,
+    trustedOrigins,
+    lanSessionTtlDays,
     maxFileSize,
     perUserQuotaBytes,
     minFreeBytes,

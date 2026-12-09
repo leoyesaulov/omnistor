@@ -1,0 +1,60 @@
+# ---------------------------------------------------------------------------
+# The LAN ingress.
+#
+# Terminates TLS for the LAN hostname and forwards to the same app container
+# cloudflared talks to. The certificate comes from Let's Encrypt over DNS-01,
+# because the hostname deliberately resolves to a private address that no CA
+# can reach.
+#
+# The app is NOT told which ingress a request came through, and nothing here
+# tries to tell it: a header claiming "this is the LAN" would be forwarded just
+# as happily by cloudflared on behalf of a remote client. Identity is decided
+# by credentials the app verifies itself (see src/auth.ts).
+# ---------------------------------------------------------------------------
+{
+	acme_dns cloudflare {env.CF_DNS_API_TOKEN}
+}
+
+{$LAN_HOSTNAME} {
+	# Strict host match. Caddy already routes by host, but this makes a
+	# mismatch an explicit refusal rather than a fallthrough, so the app never
+	# sees a Host it did not expect.
+	@wronghost not host {$LAN_HOSTNAME}
+	respond @wronghost 421
+
+	# routes/uploads.ts buffers an entire chunk in memory before writing it, so
+	# this is the outer guard on that allocation. Keep it above CHUNK_SIZE
+	# (32 MiB default) and below the app container's mem_limit.
+	request_body {
+		max_size 40MB
+	}
+
+	# No `encode`: every payload here is either small JSON or an opaque
+	# octet-stream of already-compressed file bytes. Compressing would burn CPU
+	# at hundreds of MB/s to save nothing.
+
+	reverse_proxy app:8787 {
+		# OVERWRITE, never append. `reverse_proxy` appends to X-Forwarded-For by
+		# default, and src/http.ts keys its rate limiter on the LEFTMOST entry —
+		# so an appending proxy would let a client pick its own bucket by
+		# sending the header itself.
+		#
+		# `caddy validate` warns this is "unnecessary because the reverse proxy
+		# passes headers through by default". That warning is about forwarding,
+		# not about replacing, and it is wrong here: verified by sending
+		# `X-Forwarded-For: 1.2.3.4` through this exact block and observing the
+		# upstream receive only the real socket peer. Do not remove it.
+		header_up X-Forwarded-For {http.request.remote.host}
+
+		# Strip everything a client could send to impersonate the other
+		# ingress or the dev bypass. None of these are ours to forward.
+		header_up -CF-Connecting-IP
+		header_up -X-Real-IP
+		header_up -Cf-Access-Jwt-Assertion
+		header_up -X-Dev-Email
+
+		# Stream responses straight through; buffering a multi-gigabyte
+		# download would defeat the point of the fast path.
+		flush_interval -1
+	}
+}

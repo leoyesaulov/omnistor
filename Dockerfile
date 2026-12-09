@@ -70,6 +70,7 @@ COPY --from=web-build /build/web/dist/ ./web/dist/
 
 EXPOSE 8787
 
-# No published ports in docker-compose.yml either: cloudflared is the only
-# thing that can reach this port, over the internal docker network.
+# This service publishes no port in docker-compose.yml either: only cloudflared
+# and lan-proxy can reach it, over the internal docker network. lan-proxy is
+# the one container with a published port, and it binds a single LAN address.
 CMD ["node", "src/index.ts"]
