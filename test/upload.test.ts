@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
+  ADMIN,
   ALICE,
   BOB,
   createUpload,
@@ -182,6 +183,131 @@ test('the disk guard refuses uploads below MIN_FREE_BYTES', async (t) => {
   const res = await createUpload(h, { name: 'nospace.bin', parentId: 'root-shared', size: 10 });
   assert.equal(res.status, 507);
   assert.equal((await res.json() as { error: { code: string } }).error.code, 'insufficient_storage');
+});
+
+/* ---------- server-wide storage cap and the shared-volume disk guard ---------- */
+
+function errorCode(body: unknown): string {
+  return (body as { error: { code: string } }).error.code;
+}
+
+test('the server-wide storage cap counts every user, not just the uploader', async (t) => {
+  const h = await makeHarness({ STORAGE_QUOTA_BYTES: '200000' });
+  t.after(() => h.close());
+
+  // Bob fills most of the server; Alice has stored nothing herself.
+  await uploadFile(h, { name: 'bobs.bin', parentId: 'root-shared', bytes: fillBytes(150000), email: BOB });
+
+  const res = await createUpload(h, { name: 'alices.bin', parentId: 'root-shared', size: 60000 });
+  assert.equal(res.status, 507);
+  assert.equal(errorCode(await res.json()), 'storage_full');
+  assert.deepEqual(fs.readdirSync(path.join(h.dataDir, 'tmp')), [], 'a refused upload must not leave a staging file');
+
+  // Exactly filling the cap is allowed.
+  assert.equal((await createUpload(h, { name: 'fits.bin', parentId: 'root-shared', size: 50000 })).status, 201);
+});
+
+test('deduplicated copies still count against the storage cap', async (t) => {
+  const h = await makeHarness({ STORAGE_QUOTA_BYTES: '250000' });
+  t.after(() => h.close());
+
+  const bytes = fillBytes(100000, 3);
+  await uploadFile(h, { name: 'one.bin', parentId: 'root-shared', bytes });
+  await uploadFile(h, { name: 'two.bin', parentId: 'root-shared', bytes, email: BOB });
+
+  const res = await createUpload(h, { name: 'three.bin', parentId: 'root-shared', size: 60000 });
+  assert.equal(res.status, 507);
+  assert.equal(errorCode(await res.json()), 'storage_full');
+});
+
+test('in-flight uploads reserve their full size against the storage cap', async (t) => {
+  const h = await makeHarness({ STORAGE_QUOTA_BYTES: '200000' });
+  t.after(() => h.close());
+
+  // Started, not a byte sent: still holds its whole declared size.
+  const started = await createUpload(h, { name: 'pending.bin', parentId: 'root-shared', size: 150000 });
+  assert.equal(started.status, 201);
+  const ticket = await started.json() as UploadTicket;
+
+  const res = await createUpload(h, { name: 'late.bin', parentId: 'root-shared', size: 60000, email: BOB });
+  assert.equal(res.status, 507);
+  assert.equal(errorCode(await res.json()), 'storage_full');
+
+  // Cancelling releases the reservation.
+  assert.equal((await h.del(`/api/uploads/${ticket.uploadId}`)).status, 204);
+  assert.equal((await createUpload(h, { name: 'late.bin', parentId: 'root-shared', size: 60000, email: BOB })).status, 201);
+});
+
+test('/me reports server storage to admins only', async (t) => {
+  const h = await makeHarness({ STORAGE_QUOTA_BYTES: '1MiB' });
+  t.after(() => h.close());
+
+  await uploadFile(h, { name: 'a.bin', parentId: 'root-shared', bytes: fillBytes(1000) });
+  await uploadFile(h, { name: 'b.bin', parentId: 'root-shared', bytes: fillBytes(2000, 9), email: BOB });
+
+  const admin = await h.getJson<MeDTO>('/api/me', ADMIN);
+  assert.equal(admin.isAdmin, true);
+  assert.deepEqual(admin.storage, { usedBytes: 3000, quotaBytes: 1024 * 1024 });
+
+  const alice = await h.getJson<MeDTO>('/api/me');
+  assert.equal(alice.isAdmin, false);
+  assert.equal(alice.storage, null);
+});
+
+test('/me reports a null storage cap to admins when none is set', async (t) => {
+  const h = await makeHarness();
+  t.after(() => h.close());
+
+  const admin = await h.getJson<MeDTO>('/api/me', ADMIN);
+  assert.deepEqual(admin.storage, { usedBytes: 0, quotaBytes: null });
+});
+
+test('concurrent upload starts cannot jointly overcommit free space', async (t) => {
+  const floor = 100000;
+  const h = await makeHarness({ MIN_FREE_BYTES: String(floor) });
+  t.after(() => h.close());
+  // Room above the floor for one 100 000-byte upload, not two.
+  h.server.ctx.freeSpace = () => ({ freeBytes: floor + 150000, totalBytes: 10 * floor });
+
+  const results = await Promise.all([
+    createUpload(h, { name: 'one.bin', parentId: 'root-shared', size: 100000 }),
+    createUpload(h, { name: 'two.bin', parentId: 'root-shared', size: 100000, email: BOB }),
+  ]);
+  const statuses = results.map((r) => r.status).sort();
+  assert.deepEqual(statuses, [201, 507]);
+  const refused = results.find((r) => r.status === 507)!;
+  assert.equal(errorCode(await refused.json()), 'insufficient_storage');
+});
+
+test('a chunk is refused while free space is below the floor, and the upload resumes after', async (t) => {
+  const floor = 1024 * 1024;
+  const h = await makeHarness({ MIN_FREE_BYTES: String(floor) });
+  t.after(() => h.close());
+  let free = 100 * floor;
+  h.server.ctx.freeSpace = () => ({ freeBytes: free, totalBytes: 1000 * floor });
+
+  const bytes = fillBytes(CHUNK * 2, 5);
+  const created = await createUpload(h, { name: 'squeezed.bin', parentId: 'root-shared', size: bytes.length });
+  assert.equal(created.status, 201);
+  const ticket = await created.json() as UploadTicket;
+  assert.equal((await putChunk(h, ticket, 0, bytes)).status, 200);
+
+  // Another tenant of the volume eats the headroom mid-upload.
+  free = floor + CHUNK - 1;
+  const refused = await putChunk(h, ticket, 1, bytes);
+  assert.equal(refused.status, 507);
+  assert.equal(errorCode(await refused.json()), 'insufficient_storage');
+
+  const status = await h.getJson<UploadTicket>(`/api/uploads/${ticket.uploadId}`);
+  assert.deepEqual(status.received, [0], 'the refused chunk must not be marked received');
+  assert.ok(fs.existsSync(path.join(h.dataDir, 'tmp', `${ticket.uploadId}.part`)), 'staging must survive for a resume');
+
+  free = 100 * floor;
+  assert.equal((await putChunk(h, ticket, 1, bytes)).status, 200);
+  const done = await h.postJson(`/api/uploads/${ticket.uploadId}/complete`, {});
+  assert.equal(done.status, 201);
+  const dl = await h.req(`/api/nodes/${(await done.json() as CompleteUploadResponse).node.id}/download`);
+  assert.equal(sha256(new Uint8Array(await dl.arrayBuffer())), sha256(bytes));
 });
 
 test('identical bytes are stored once and reported as deduplicated', async (t) => {

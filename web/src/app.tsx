@@ -757,6 +757,7 @@ function Sidebar({
               <span class="dim small">No quota set</span>
             )}
           </div>
+          {me.storage ? <StorageMeter storage={me.storage} /> : null}
           <div class="whoami">
             <span class="whoami-email truncate" title={me.email}>
               {me.email}
@@ -766,6 +767,30 @@ function Sidebar({
         </div>
       </aside>
     </>
+  );
+}
+
+/** Admin-only: everything stored on the server against `STORAGE_QUOTA_BYTES`. */
+function StorageMeter({ storage }: { storage: NonNullable<MeDTO['storage']> }) {
+  const used = storage.usedBytes;
+  const cap = storage.quotaBytes;
+  return (
+    <div class="usage">
+      <div class="usage-line">
+        <span>Server storage</span>
+        {cap ? <span class="dim">{Math.round(percent(used, cap))}%</span> : null}
+      </div>
+      {cap ? (
+        <>
+          <Progress value={used} total={cap} tone={used / cap > 0.9 ? 'warn' : undefined} />
+          <span class="dim small">
+            {formatBytes(used)} of {formatBytes(cap)}
+          </span>
+        </>
+      ) : (
+        <span class="dim small">{formatBytes(used)} used · No limit set</span>
+      )}
+    </div>
   );
 }
 

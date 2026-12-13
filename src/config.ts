@@ -47,6 +47,8 @@ export interface Config {
 
   maxFileSize: number;
   perUserQuotaBytes: number | null;
+  /** Cap on the logical bytes stored across every user, or `null` for none. */
+  storageQuotaBytes: number | null;
   minFreeBytes: number;
   chunkSize: number;
   maxInflightUploads: number;
@@ -247,6 +249,14 @@ export function loadConfig(env: Env = process.env): Config {
     else perUserQuotaBytes = v;
   }
 
+  let storageQuotaBytes: number | null = null;
+  const storageQuotaRaw = (env.STORAGE_QUOTA_BYTES ?? '').trim();
+  if (storageQuotaRaw !== '') {
+    const v = parseSize(storageQuotaRaw);
+    if (v === null || v <= 0) problems.push(`STORAGE_QUOTA_BYTES must be a positive byte count or blank for unlimited, got ${JSON.stringify(storageQuotaRaw)}`);
+    else storageQuotaBytes = v;
+  }
+
   let maxInflightUploads = 64;
   const inflightRaw = (env.MAX_INFLIGHT_UPLOADS ?? '').trim();
   if (inflightRaw !== '') {
@@ -287,6 +297,7 @@ export function loadConfig(env: Env = process.env): Config {
     lanSessionTtlDays,
     maxFileSize,
     perUserQuotaBytes,
+    storageQuotaBytes,
     minFreeBytes,
     chunkSize,
     maxInflightUploads,

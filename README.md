@@ -113,7 +113,10 @@ chmod 600 .env
 
 Leave `CF_ACCESS_AUD` and `TUNNEL_TOKEN` blank for now; steps 3 and 4 produce
 them. Every variable is commented in `.env.example`, including which ones are
-secrets.
+secrets. Its first section (`HOST_DATA_DIR`, `COMPOSE_PROFILES`, …) describes
+the host; the example values are this deployment's — see
+[Deploying to another environment](#deploying-to-another-environment) when
+they are not yours.
 
 ### 2. Create the data directory
 
@@ -188,8 +191,11 @@ logging in.
 
 ### 5. Set up the fast LAN path — *mostly on your router*
 
-Optional. Leave `LAN_HOSTNAME` empty in `.env` and skip this; everything then
-goes through the tunnel as before. Worth doing if you upload from inside the
+Optional. Drop `lan` from `COMPOSE_PROFILES` (so `COMPOSE_PROFILES=tunnel`),
+leave `LAN_HOSTNAME` empty in `.env`, and skip this; everything then goes
+through the tunnel as before. Both, not just one: `make env-check` refuses a
+`LAN_HOSTNAME` without the `lan` profile, because the app would advertise a
+LAN path nothing serves. Worth doing if you upload from inside the
 house: the LAN link here is 2.5 GbE, against a residential uplink.
 
 **(a) DNS — the part that surprises people.** `lan.omniserv.me` must resolve to
@@ -276,13 +282,52 @@ Then open https://cloud.omniserv.me. You should get a one-time-PIN prompt.
 
 | Target | What it does |
 |---|---|
-| `make init-storage` | create `/storage/omnistor` + sentinel, verify the partition |
+| `make env-check` | check `.env` is complete for the profiles in `COMPOSE_PROFILES` (run by `up`, `restart`, `rebuild`) |
+| `make init-storage` | create `HOST_DATA_DIR` (here `/storage/omnistor`) + sentinel, verify the partition (and its UUID, if `EXPECTED_STORAGE_UUID` is set) |
 | `make up` / `make down` | start (building if needed) / stop the stack |
 | `make logs` / `make ps` | follow logs / show status and published ports (expected: none) |
 | `make rebuild` | `--no-cache --pull` rebuild and recreate |
 | `make verify` | run every isolation check |
 | `make lan-check` | re-check just the LAN ingress (DNS, TLS, app still unreachable) |
 | `make test` / `make typecheck` / `make build-web` | host-side dev loop |
+
+### Deploying to another environment
+
+Nothing host-specific lives in `docker-compose.yml` or the scripts; it all
+comes from `.env` (read by Compose itself, and by the deploy scripts through
+`deploy/env.sh`, which greps out only the public keys and never sources the
+file). The keys, with this deployment's values as the examples:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `HOST_DATA_DIR` | host directory bind-mounted at `/data`; a subdirectory, never a partition root | **required** |
+| `STORAGE_ROOT` | the partition it must sit on; checked to be a real mount, never mounted itself | parent of `HOST_DATA_DIR` |
+| `EXPECTED_STORAGE_UUID` | filesystem UUID `STORAGE_ROOT` must have | blank = no check |
+| `STORAGE_NEIGHBOUR` | other data on the partition that `make verify` proves untouched (checks 8–9) | blank = skip those checks |
+| `APP_USER` | container `uid:gid`; `0:0` under rootless Docker, e.g. `1000:1000` under rootful (see [below](#why-the-app-runs-as-container-uid-0)) | `0:0` |
+| `APP_MEM_LIMIT` | app container memory ceiling; must fit `CHUNK_SIZE x 6` | `1g` |
+| `COMPOSE_PROFILES` | which ingresses run: `tunnel`, `lan`, or `tunnel,lan` | none (app only) |
+| `STORAGE_QUOTA_BYTES` | cap on total bytes stored across all users (logical, like `PER_USER_QUOTA_BYTES`) | blank = unlimited |
+
+`tunnel` needs `TUNNEL_TOKEN`; `lan` needs `LAN_HOSTNAME`, `LAN_BIND_IP` and
+`CF_DNS_API_TOKEN`, and without `lan` `LAN_HOSTNAME` must be empty. Compose
+cannot enforce per-profile requirements itself, so `make env-check` does —
+start the stack through `make`, not bare `docker compose up`.
+
+First run on a new host:
+
+```bash
+cp .env.example .env && chmod 600 .env   # set the host section, then the rest
+make env-check                           # fix whatever it reports
+make init-storage                        # prints the partition's UUID — pin it in .env
+make up
+make verify
+```
+
+On **rootful** Docker, set `APP_USER=1000:1000` and, after `make
+init-storage`, `sudo chown 1000:1000` the data directory. After removing a
+profile from `COMPOSE_PROFILES`, run `make down && make up` so its container
+does not keep running (`make down` stops every profile's services).
 
 ---
 
@@ -415,10 +460,11 @@ matter anyway: no capabilities, no privilege escalation, read-only rootfs. The
 result is a process with no host privileges that can write exactly one
 directory.
 
-If you ever redeploy this on **rootful** Docker, change `user: "0:0"` to
-`user: "1000:1000"` in `docker-compose.yml` and `chown 1000:1000
-/storage/omnistor`. There is deliberately no `USER` line in the Dockerfile —
-the uid is a property of the deployment, not the image.
+If you ever redeploy this on **rootful** Docker, set `APP_USER=1000:1000` in
+`.env` and `chown 1000:1000 /storage/omnistor` (your `HOST_DATA_DIR`) — under
+rootful Docker container uid 0 *is* host root, and `make verify` fails on it.
+There is deliberately no `USER` line in the Dockerfile — the uid is a property
+of the deployment, not the image.
 
 ### Storage isolation
 
@@ -438,8 +484,9 @@ host uid 1000 (`omni`). So if `/storage` were ever mounted wholesale, the
 container *could* write to `sanos/`. It is not mounted. Only
 `/storage/omnistor` is, so everything else on the partition is outside the
 container's filesystem namespace entirely and no code path, bug or traversal
-attempt can reach it. `make verify` asserts that the compose file contains
-exactly one `/storage` bind source and that it is never bare `/storage`.
+attempt can reach it. `make verify` asserts, against the resolved compose
+config, that `HOST_DATA_DIR` is bound exactly once, that nothing else under
+`STORAGE_ROOT` is bound, and that the bare `STORAGE_ROOT` never is.
 
 ### The mount sentinel
 
@@ -450,9 +497,9 @@ splitting the data set and filling `/`. Two cheap guards:
 
 - the bind mount uses the long syntax with `bind: { create_host_path: false }`,
   so Compose **refuses to start** rather than inventing the directory;
-- `/data/.omnistor-volume` records the filesystem's device id and is checked
-  at startup (`REQUIRE_VOLUME_SENTINEL=1`); the app exits loudly on a mismatch
-  or a missing marker.
+- `/data/.omnistor-volume` records the filesystem's device id as a
+  `device=<n>` line and is checked at startup (`REQUIRE_VOLUME_SENTINEL=1`);
+  the app exits loudly on a mismatch or a missing marker.
 
 To drill it: `mv /storage/omnistor/.omnistor-volume{,.bak}`, confirm the app
 refuses to start, then move it back.
@@ -551,25 +598,30 @@ Notes:
 
 `make verify` runs the isolation checks and prints pass/fail per item:
 
-1. the compose file names exactly one `/storage` bind source and never bare
-   `/storage`; the Docker socket appears nowhere
+1. the resolved compose config binds `HOST_DATA_DIR` (`/storage/omnistor`)
+   exactly once, at `/data`, nothing else under `STORAGE_ROOT`, and never the
+   bare `STORAGE_ROOT` (`/storage`); the Docker socket appears nowhere
 2. against the **resolved** compose config (not its text, so no default or
    interpolation can hide a binding): no service except `lan-proxy` publishes
    a port, every `lan-proxy` port binds a specific `host_ip`, and `lan-proxy`
-   receives only the two environment values it needs
+   receives only the two environment values it needs. Without the `lan`
+   profile, nothing publishes a port at all — including a leftover
+   `lan-proxy` container from before the profile was dropped
 3. `curl http://127.0.0.1:8787/healthz` and
    `curl http://$LAN_BIND_IP:8787/healthz` from the host both **fail** — the
    app is reachable from neither — while `/healthz` answers from inside the
    container; `lan-proxy` does not answer on loopback; and
    `curl https://lan.omniserv.me/healthz` succeeds **without `-k`**, which is
    what catches a failed DNS-01 renewal before a browser does
-4. the container runs as uid 0 while `/storage/omnistor` is owned by host uid
-   1000 — i.e. the rootless mapping is intact
+4. the container runs as `APP_USER`'s uid (here 0) while `/storage/omnistor`
+   is owned by what that uid maps to — here host uid 1000 under rootless
+   Docker; uid 0 under rootful Docker fails outright
 5. `touch /` inside the container fails (read-only rootfs)
 6. `touch /data/...` succeeds
-7. `ls /storage` inside the container fails
-8. nothing named `sanos` appears under `/data`
+7. `ls /storage` (`STORAGE_ROOT`) inside the container fails
+8. nothing named `sanos` (`STORAGE_NEIGHBOUR`'s name) appears under `/data`
 9. `du -sb /storage/sanos` is byte-identical before and after the run
+   (8 and 9 are skipped when `STORAGE_NEIGHBOUR` is blank)
 
 Worth doing by hand once, too:
 
@@ -601,7 +653,9 @@ failed silently at boot. `sudo mount /storage`, check `dmesg` and
 `/data/.omnistor-volume` is missing or records a different device id than the
 filesystem actually mounted — which is exactly the condition it exists to
 catch. Confirm `findmnt /storage` shows the expected partition, then re-run
-`make init-storage`.
+`make init-storage`. (If the error says "no device= line", the sentinel was
+written by an older `init-storage` as a bare number; re-running it rewrites
+the file in the format the app reads.)
 
 **`cloudflared` logs `failed to connect to the edge` / token errors**
 `TUNNEL_TOKEN` is wrong, truncated, or belongs to a deleted tunnel. Copy it
@@ -655,9 +709,11 @@ message appears if the account was removed from `ALLOWED_EMAILS`, which is
 deliberate: the allowlist is re-checked on every request.
 
 **Uploads rejected with a disk-space error**
-Free space on `/storage` fell below `MIN_FREE_BYTES`. That guard exists so a
-full partition cannot wedge the other services living on it. Delete something
-or lower the threshold deliberately.
+Free space on the filesystem holding `HOST_DATA_DIR` (here `/storage`) fell
+below `MIN_FREE_BYTES`, counting space reserved by uploads already in flight —
+or, if set, the total stored would exceed `STORAGE_QUOTA_BYTES`. The free-space
+guard exists so a full partition cannot wedge the other services living on it.
+Delete something, or change the limit deliberately.
 
 **`docker build` or `make up` fails with `failed to add the host (vethXXXX)
 <=> sandbox (vethYYYY) pair interfaces: operation not supported`**

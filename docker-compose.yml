@@ -2,13 +2,20 @@
 # Omnistor — Docker Compose stack.
 #
 # Three containers on one private bridge network:
-#   app         Node 26 + Hono, no published ports at all
-#   cloudflared Cloudflare Tunnel connector — the remote ingress
-#   lan-proxy   Caddy, TLS for the LAN hostname — the local ingress
+#   app         Node 26 + Hono, no published ports at all       (always)
+#   cloudflared Cloudflare Tunnel connector — the remote ingress (profile: tunnel)
+#   lan-proxy   Caddy, TLS for the LAN hostname — the local ingress (profile: lan)
 #
 # Two ingresses, and neither is trusted for identity: the app verifies an
 # Access JWT or its own session cookie itself, so no header has to be believed
 # about where a request came from (see src/auth.ts).
+#
+# Each ingress is opt-in per environment through COMPOSE_PROFILES in .env
+# (`tunnel`, `lan`, or `tunnel,lan`); Compose reads that key from .env on its
+# own. Everything host-specific — the data directory, the container uid, the
+# memory ceiling — comes from .env too, so this file is the same on every
+# machine. Use `make up` rather than bare `docker compose up`: `make env-check`
+# enforces what Compose cannot (see the note on cloudflared's environment).
 #
 # Deliberate absences, each load-bearing:
 #   * `ports:` on lan-proxy ONLY    -> the app container is still unreachable
@@ -21,8 +28,11 @@
 #                                      silently become an ingress.
 #   * no /var/run/docker.sock       -> mounting the docker socket would be
 #                                      equivalent to handing over the host.
-#   * no bind mount of /storage     -> only /storage/omnistor is mounted, so
-#                                      /storage/sanos is outside the
+#   * no bind mount of the partition
+#     root                          -> only $HOST_DATA_DIR is mounted (here,
+#                                      /storage/omnistor), never its parent, so
+#                                      anything else on that partition (here,
+#                                      /storage/sanos) is outside the
 #                                      container's filesystem namespace
 #                                      entirely. Structural, not a permission
 #                                      check.
@@ -38,17 +48,15 @@ services:
     image: omnistor-app:local
     restart: unless-stopped
 
-    # Container uid 0 is NOT host root here. Docker on this machine runs
-    # rootless, so the user namespace maps:
-    #     container uid 0    -> host uid 1000 (omni), unprivileged
-    #     container uid 1000 -> host uid 100999, a subuid nobody owns
-    # Running as container uid 0 is therefore what keeps /storage/omnistor
-    # readable by the human who owns it, with no chown and no sudo. The
-    # process is stripped of everything that could matter anyway (see
-    # cap_drop / security_opt / read_only below).
-    # On ROOTFUL Docker this must instead be "1000:1000", and
-    # /storage/omnistor must be chowned to 1000:1000.
-    user: "0:0"
+    # APP_USER in .env; the default 0:0 is ONLY right under ROOTLESS Docker,
+    # where container uid 0 maps to the unprivileged operator account and is
+    # what keeps $HOST_DATA_DIR readable by its owner without chown or sudo.
+    # On ROOTFUL Docker container uid 0 IS host root: set APP_USER=1000:1000
+    # and chown $HOST_DATA_DIR to match. The full reasoning lives with
+    # APP_USER in .env.example. Either way the process is stripped of
+    # everything that could matter (cap_drop / security_opt / read_only
+    # below), and `make verify` checks the uid against the host ownership.
+    user: "${APP_USER:-0:0}"
 
     # --- hardening ---------------------------------------------------------
     read_only: true            # root filesystem immutable; /data and /tmp only
@@ -61,7 +69,8 @@ services:
       - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
 
     # --- resource ceilings (a runaway here must not take the host down) ----
-    mem_limit: 1g
+    # APP_MEM_LIMIT in .env. CHUNK_SIZE x 6 in-flight chunks must fit in it.
+    mem_limit: ${APP_MEM_LIMIT:-1g}
     cpus: 2.0
     pids_limit: 256
 
@@ -76,14 +85,17 @@ services:
       NODE_ENV: production
       DATA_DIR: /data
       # Refuse to start unless /data/.omnistor-volume exists and matches the
-      # filesystem device id recorded in it. Guards against the `nofail`
-      # fstab entry silently leaving us writing to the 52G root partition.
+      # filesystem device id recorded in it. Guards against a `nofail` fstab
+      # entry silently leaving us writing to the root partition (here, 52G).
       REQUIRE_VOLUME_SENTINEL: "1"
       # Derived from the single hostname variable so the origin the app trusts
       # and the origin Caddy serves a certificate for cannot drift apart. `:+`
       # rather than a bare substitution: an empty LAN_HOSTNAME yields an empty
       # value, which the app reads as "no LAN path", instead of the bare
-      # "https://" that would be a confusing startup error.
+      # "https://" that would be a confusing startup error. That is also why
+      # LAN_HOSTNAME must be empty whenever the `lan` profile is off: the app
+      # would otherwise advertise a LAN path nothing serves (`make env-check`
+      # refuses that combination).
       #
       # An explicit LAN_BASE_URL in .env overrides the derivation, which is
       # REQUIRED when LAN_HTTPS_PORT is not 443: this value is what the CSRF
@@ -94,12 +106,15 @@ services:
 
     volumes:
       # Long syntax on purpose: `create_host_path: false` makes Compose refuse
-      # to start if /storage/omnistor is missing, rather than inventing the
-      # directory on whatever filesystem happens to be at /storage. Run
-      # `make init-storage` once instead.
-      # Source is the subdirectory, NEVER the partition root /storage.
+      # to start if $HOST_DATA_DIR is missing, rather than inventing the
+      # directory on whatever filesystem happens to be mounted (or not) at its
+      # parent. Run `make init-storage` once instead.
+      # Source is the subdirectory, NEVER the partition root (STORAGE_ROOT);
+      # deploy/verify.sh asserts that against the resolved config. `:?` is
+      # safe here because app has no profile: it is always interpolated, and
+      # always needs this.
       - type: bind
-        source: /storage/omnistor
+        source: ${HOST_DATA_DIR:?HOST_DATA_DIR must be set in .env}
         target: /data
         bind:
           create_host_path: false
@@ -136,6 +151,7 @@ services:
     # Refresh with: docker buildx imagetools inspect cloudflare/cloudflared:latest
     image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     restart: unless-stopped
+    profiles: [tunnel]
 
     # Remotely-managed tunnel: all routing (cloud.omniserv.me -> http://app:8787)
     # is configured in the Zero Trust dashboard, so there is no config file and
@@ -145,10 +161,19 @@ services:
     # Deliberately NO `env_file:` here. cloudflared needs exactly one value,
     # so it gets exactly one value — CF_ACCESS_AUD and the rest of the app's
     # config never enter this container's environment. Compose interpolates
-    # ${TUNNEL_TOKEN} from ./.env, and `:?` makes a missing or empty token a
-    # startup error instead of a connector that silently never connects.
+    # ${TUNNEL_TOKEN} from ./.env.
+    #
+    # No `:?` on this service's variables (or lan-proxy's): Compose resolves
+    # variables across the whole file, not just the services whose profile is
+    # active, so a required variable here could make every environment that
+    # leaves this profile off refuse to start too. A missing or empty token is
+    # instead a `make env-check` error, checked only when `tunnel` is in
+    # COMPOSE_PROFILES — still a startup error rather than a connector that
+    # silently never connects, provided you start through make. The `:-`
+    # empty default only keeps Compose from warning about it in environments
+    # that do not run the tunnel at all.
     environment:
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?TUNNEL_TOKEN must be set in .env}
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
 
     # Same hardening. No `user:` override: this container touches no host
     # path, so the image default is fine and whatever subuid it maps to is
@@ -187,6 +212,7 @@ services:
       dockerfile: Dockerfile
     image: omnistor-lan-proxy:local
     restart: unless-stopped
+    profiles: [lan]
 
     # The ONLY published ports in the stack, and deliberately bound to one
     # address rather than 0.0.0.0. Port 80 is here solely so a plain-HTTP
@@ -196,16 +222,25 @@ services:
     #     net.ipv4.ip_unprivileged_port_start=443
     # persisted in /etc/sysctl.d/. Without it, set LAN_HTTPS_PORT=8443 (and
     # LAN_HTTP_PORT=8080) in .env and put the port in LAN_HOSTNAME's URL.
+    #
+    # The loopback default is a fail-closed placeholder, not a configuration:
+    # `:?` cannot be used on a profiled service (see cloudflared), and a bare
+    # ${LAN_BIND_IP} that came out empty would publish ":443:443" — every
+    # interface, the one thing this binding exists to prevent. Unset, the
+    # proxy is unreachable from the LAN instead; `make env-check` refuses to
+    # start that way and `make verify` fails on a loopback binding.
     ports:
-      - "${LAN_BIND_IP:?LAN_BIND_IP must be set in .env}:${LAN_HTTPS_PORT:-443}:443"
-      - "${LAN_BIND_IP}:${LAN_HTTP_PORT:-80}:80"
+      - "${LAN_BIND_IP:-127.0.0.1}:${LAN_HTTPS_PORT:-443}:443"
+      - "${LAN_BIND_IP:-127.0.0.1}:${LAN_HTTP_PORT:-80}:80"
 
     # Deliberately NO `env_file:`, same reasoning as cloudflared. This
     # container needs a DNS token and a hostname; it never sees CF_ACCESS_AUD,
-    # TUNNEL_TOKEN or anything else the app is configured with.
+    # TUNNEL_TOKEN or anything else the app is configured with. Both are
+    # required when the `lan` profile is active; `make env-check` enforces it
+    # (no `:?`, for the reason given on cloudflared).
     environment:
-      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:?CF_DNS_API_TOKEN must be set in .env}
-      LAN_HOSTNAME: ${LAN_HOSTNAME:?LAN_HOSTNAME must be set in .env}
+      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
+      LAN_HOSTNAME: ${LAN_HOSTNAME:-}
 
     # Same hardening as the rest of the stack, with one exception: binding
     # 443 inside the container's own netns needs this single capability back.
@@ -222,9 +257,10 @@ services:
     pids_limit: 128
 
     volumes:
-      # Named volumes, NOT binds under /storage: deploy/verify.sh asserts that
-      # /storage/omnistor is the one and only host path in this file, and the
-      # certificate store has no business living in the data partition.
+      # Named volumes, NOT binds under STORAGE_ROOT: deploy/verify.sh asserts
+      # that $HOST_DATA_DIR is the one and only host path on that partition
+      # mounted anywhere in this file, and the certificate store has no
+      # business living in the data partition.
       # Losing caddy_data means re-issuing certificates and hitting Let's
       # Encrypt rate limits, so it must survive `docker compose down`.
       - caddy_data:/data

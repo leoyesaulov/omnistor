@@ -7,6 +7,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import type { MiddlewareHandler } from 'hono';
 import { accessConfigured, normalizeEmail, type Config } from './config.ts';
 import { ensureUser, type Db, type UserRow } from './db.ts';
+import type { FreeSpace } from './blobs.ts';
 import { ApiError } from './http.ts';
 import { identifyFromCookie } from './lan.ts';
 
@@ -220,4 +221,9 @@ export interface AppCtx {
   cfg: Config;
   db: Db;
   auth: Authenticator;
+  /**
+   * Free-space probe for the data volume. Optional and read per call, so a
+   * test can swap it on a running server; absent means the real `statfs`.
+   */
+  freeSpace?: (cfg: Config) => FreeSpace;
 }

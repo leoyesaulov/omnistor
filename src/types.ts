@@ -61,6 +61,11 @@ export interface MeDTO {
   usage: { bytes: number; quotaBytes: number | null };
   limits: { maxFileSize: number; chunkSize: number };
   /**
+   * Server-wide stored bytes against `STORAGE_QUOTA_BYTES`. Filled only for
+   * admins; null for everyone else.
+   */
+  storage: { usedBytes: number; quotaBytes: number | null } | null;
+  /**
    * Origin of the direct-LAN ingress, or null when there is no LAN path. The
    * client compares it against its own origin to decide whether to offer
    * enrollment — it must not guess from the hostname.
@@ -166,6 +171,7 @@ export type ApiErrorCode =
   | 'too_large'
   | 'quota_exceeded'
   | 'insufficient_storage'
+  | 'storage_full'
   | 'rate_limited'
   | 'gone'
   | 'internal';

@@ -143,6 +143,8 @@ export function createApp(ctx: AppCtx): Hono {
 }
 
 export interface Bootstrapped {
+  /** The live context handed to every route; tests may stub `ctx.freeSpace`. */
+  ctx: AppCtx;
   cfg: Config;
   db: Db;
   auth: Authenticator;
@@ -167,6 +169,7 @@ export function bootstrap(env: Env = process.env, opts: { enforce?: boolean } = 
   const sweeper = startSweeper(cfg, db);
 
   return {
+    ctx,
     cfg,
     db,
     auth,
@@ -219,7 +222,7 @@ async function main(): Promise<void> {
   const running = await startServer(process.env);
   const { cfg } = running;
   console.log(`[omnistor] listening on ${cfg.host}:${running.port} (NODE_ENV=${cfg.nodeEnv}, auth=${running.auth.mode})`);
-  console.log(`[omnistor] data dir ${cfg.dataDir}, chunk ${cfg.chunkSize} B, max file ${cfg.maxFileSize} B`);
+  console.log(`[omnistor] data dir ${cfg.dataDir}, chunk ${cfg.chunkSize} B, max file ${cfg.maxFileSize} B, storage cap ${cfg.storageQuotaBytes === null ? 'unlimited' : `${cfg.storageQuotaBytes} B`}`);
 
   let shuttingDown = false;
   const shutdown = (signal: string): void => {

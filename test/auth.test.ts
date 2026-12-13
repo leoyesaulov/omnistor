@@ -236,6 +236,20 @@ test('blank PER_USER_QUOTA_BYTES means unlimited', () => {
   assert.equal(loadConfig({ PER_USER_QUOTA_BYTES: '2GiB', DATA_DIR: '/tmp/none' }).perUserQuotaBytes, 2 * 1024 ** 3);
 });
 
+test('STORAGE_QUOTA_BYTES: blank is unlimited, sizes parse, nonsense is fatal', () => {
+  assert.equal(loadConfig({ DATA_DIR: '/tmp/none' }).storageQuotaBytes, null);
+  assert.equal(loadConfig({ STORAGE_QUOTA_BYTES: '  ', DATA_DIR: '/tmp/none' }).storageQuotaBytes, null);
+  assert.equal(loadConfig({ STORAGE_QUOTA_BYTES: '2GiB', DATA_DIR: '/tmp/none' }).storageQuotaBytes, 2 * 1024 ** 3);
+  assert.equal(loadConfig({ STORAGE_QUOTA_BYTES: '123456', DATA_DIR: '/tmp/none' }).storageQuotaBytes, 123456);
+  for (const bad of ['lots', '-5', '0', '1.5 parsecs']) {
+    assert.throws(
+      () => loadConfig({ STORAGE_QUOTA_BYTES: bad, DATA_DIR: '/tmp/none' }),
+      (err: unknown) => err instanceof ConfigError && err.problems.some((p) => p.startsWith('STORAGE_QUOTA_BYTES must be a positive byte count')),
+      `STORAGE_QUOTA_BYTES=${bad} must be rejected`,
+    );
+  }
+});
+
 /* ---------- which credentials the authenticator will accept ---------- */
 
 const LAN_ORIGIN = 'https://lan.example.test';
