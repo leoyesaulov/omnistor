@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Deploy master to the server, through a self-hosted runner installed on it.
+#
+# Configuration: every key in deploy/env.keys is mapped below from a GitHub
+# secret or variable of the same name, in the `production` environment.
+# `make env-render` then merges them UNDER the server's override file: a
+# non-empty value there wins, and the runner fills in everything else (see
+# deploy/env.sh). An unset secret or variable arrives as an empty string,
+# which counts as not set, so the app's or Compose's default applies.
+#
+# SECURITY: this repository is public, and a self-hosted runner runs whatever
+# a workflow tells it to, on the machine that holds the data. The trigger
+# below is only part of the defence, because a fork's pull request can add
+# a workflow file of its own. These settings are REQUIRED (README, "Deploying
+# from GitHub"):
+#   * Settings -> Actions -> General -> "Fork pull request workflows from
+#     outside collaborators": Require approval for all outside collaborators.
+#   * Settings -> Environments -> production: deployment branches limited to
+#     master, and the secrets and variables kept there, not at repository
+#     level.
+#   * The runner carries the extra label `omnistor`, runs as the unprivileged
+#     user that owns HOST_DATA_DIR, and never as root.
+# ---------------------------------------------------------------------------
+name: deploy
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time; a newer push waits rather than cancelling a deploy
+# halfway through `up`.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # A fork inherits this file. Never let one even queue for the runner.
+    if: ${{ !github.event.repository.fork }}
+    runs-on: [self-hosted, omnistor]
+    environment: production
+    timeout-minutes: 30
+
+    # Every stack target in the Makefile re-renders first, but after the render
+    # step the secrets are deliberately gone from the environment. A re-render
+    # would then quietly drop them. With this set, env-render keeps the files
+    # the render step produced.
+    env:
+      OMNISTOR_KEEP_RENDERED: "1"
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job never pushes; do not leave a token in .git/config on the
+          # server.
+          persist-credentials: false
+
+      # The ONLY step that sees the secrets. Every later step runs Compose
+      # from the rendered files, so the runner's values cannot outrank an
+      # override, and the secrets are not in those steps' environment at all.
+      - name: Render configuration
+        env:
+          # Where the manual override file lives on the server. Outside the
+          # checkout, because actions/checkout cleans untracked files.
+          OMNISTOR_OVERRIDE_FILE: ${{ vars.OMNISTOR_OVERRIDE_FILE || '~/.config/omnistor/override.env' }}
+          # Secrets (environment `production` -> Secrets)
+          CF_ACCESS_AUD:         ${{ secrets.CF_ACCESS_AUD }}
+          TUNNEL_TOKEN:          ${{ secrets.TUNNEL_TOKEN }}
+          CF_DNS_API_TOKEN:      ${{ secrets.CF_DNS_API_TOKEN }}
+          # Variables (environment `production` -> Variables)
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
+          ALLOWED_EMAILS:        ${{ vars.ALLOWED_EMAILS }}
+          ADMIN_EMAILS:          ${{ vars.ADMIN_EMAILS }}
+          PUBLIC_BASE_URL:       ${{ vars.PUBLIC_BASE_URL }}
+          MAX_FILE_SIZE:         ${{ vars.MAX_FILE_SIZE }}
+          PER_USER_QUOTA_BYTES:  ${{ vars.PER_USER_QUOTA_BYTES }}
+          STORAGE_QUOTA_BYTES:   ${{ vars.STORAGE_QUOTA_BYTES }}
+          MIN_FREE_BYTES:        ${{ vars.MIN_FREE_BYTES }}
+          CHUNK_SIZE:            ${{ vars.CHUNK_SIZE }}
+          MAX_INFLIGHT_UPLOADS:  ${{ vars.MAX_INFLIGHT_UPLOADS }}
+          LAN_SESSION_TTL_DAYS:  ${{ vars.LAN_SESSION_TTL_DAYS }}
+          PORT:                  ${{ vars.PORT }}
+          HOST:                  ${{ vars.HOST }}
+          WEB_DIR:               ${{ vars.WEB_DIR }}
+          COMPOSE_PROFILES:      ${{ vars.COMPOSE_PROFILES }}
+          HOST_DATA_DIR:         ${{ vars.HOST_DATA_DIR }}
+          APP_USER:              ${{ vars.APP_USER }}
+          APP_MEM_LIMIT:         ${{ vars.APP_MEM_LIMIT }}
+          LAN_HOSTNAME:          ${{ vars.LAN_HOSTNAME }}
+          LAN_BIND_IP:           ${{ vars.LAN_BIND_IP }}
+          LAN_HTTPS_PORT:        ${{ vars.LAN_HTTPS_PORT }}
+          LAN_HTTP_PORT:         ${{ vars.LAN_HTTP_PORT }}
+          LAN_BASE_URL:          ${{ vars.LAN_BASE_URL }}
+          STORAGE_ROOT:          ${{ vars.STORAGE_ROOT }}
+          EXPECTED_STORAGE_UUID: ${{ vars.EXPECTED_STORAGE_UUID }}
+          STORAGE_NEIGHBOUR:     ${{ vars.STORAGE_NEIGHBOUR }}
+        # env-clean first, so OMNISTOR_KEEP_RENDERED cannot keep a stale file.
+        run: make env-clean env-render
+
+      - name: Check configuration
+        run: make env-check
+
+      - name: Build and start
+        run: make up
+
+      - name: Verify isolation
+        run: make verify
+
+      # The rendered files hold secrets; do not leave them in the runner's
+      # work directory between deploys.
+      - name: Remove rendered configuration
+        if: always()
+        run: make env-clean

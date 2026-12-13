@@ -5,9 +5,9 @@
 # Run via `make verify` with the stack up. Everything here is read-only
 # except one touch inside /data, which it cleans up. Needs no sudo.
 #
-# Configured from .env through deploy/env.sh (which never sources it):
-# HOST_DATA_DIR, STORAGE_ROOT, STORAGE_NEIGHBOUR, APP_USER, COMPOSE_PROFILES
-# and the LAN_* values. Environment variables of the same names win.
+# Configured from the rendered .env.compose through deploy/env.sh (`make
+# verify` renders it first): HOST_DATA_DIR, STORAGE_ROOT, STORAGE_NEIGHBOUR,
+# APP_USER, COMPOSE_PROFILES and the LAN_* values. Never the secrets.
 #
 # Checks, in order:
 #   1  the only bind source on the partition is $HOST_DATA_DIR, mounted once,
@@ -36,7 +36,7 @@ fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; FAIL=$((FAIL+1)); }
 info() { printf '        %s\n' "$*"; }
 head2(){ printf '\n%s\n' "$*"; }
 
-DC="docker compose"
+DC="deploy/compose.sh"
 # Matches `name:` in docker-compose.yml; used to find this project's
 # containers whatever profile they were started under.
 PROJECT="${COMPOSE_PROJECT_NAME:-omnistor}"
@@ -95,6 +95,12 @@ check_published_ports() {
       const extra = got.filter((k) => !allowed.includes(k));
       if (extra.length > 0) problems.push(`lan-proxy receives config it has no business seeing: ${extra.join(", ")}`);
     }
+    // The app env_file is .env.app, which holds only app-scoped keys. If the
+    // ingress tokens show up here, something has pointed it back at a file
+    // that carries everything.
+    const appEnv = Object.keys(c.services?.app?.environment ?? {});
+    const leaked = appEnv.filter((k) => ["TUNNEL_TOKEN", "CF_DNS_API_TOKEN"].includes(k));
+    if (leaked.length > 0) problems.push(`app receives ingress credentials: ${leaked.join(", ")}`);
     if (lan && proxyPorts === 0) problems.push("lan-proxy publishes no ports: the LAN ingress would be unreachable");
     if (problems.length > 0) console.log("BAD|" + problems.join("; "));
     else if (lan) console.log(`OK|lan-proxy is the only service with ports (${proxyPorts}), each bound to one address`);

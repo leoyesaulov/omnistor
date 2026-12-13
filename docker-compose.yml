@@ -10,12 +10,19 @@
 # Access JWT or its own session cookie itself, so no header has to be believed
 # about where a request came from (see src/auth.ts).
 #
-# Each ingress is opt-in per environment through COMPOSE_PROFILES in .env
-# (`tunnel`, `lan`, or `tunnel,lan`); Compose reads that key from .env on its
-# own. Everything host-specific — the data directory, the container uid, the
-# memory ceiling — comes from .env too, so this file is the same on every
-# machine. Use `make up` rather than bare `docker compose up`: `make env-check`
-# enforces what Compose cannot (see the note on cloudflared's environment).
+# Each ingress is opt-in per environment through COMPOSE_PROFILES (`tunnel`,
+# `lan`, or `tunnel,lan`). Everything host-specific (the data directory, the
+# container uid, the memory ceiling) is configured too, so this file is the
+# same on every machine.
+#
+# Configuration never comes straight from .env or the shell. `make` renders it
+# first (deploy/env.sh): non-empty values in the override file (.env) win, and
+# the environment fills the rest; on a deploy that is the GitHub runner. The
+# result is .env.compose, which drives the interpolation below, and .env.app,
+# which is the app's env_file. Run Compose only through `make` or
+# deploy/compose.sh: a bare `docker compose` finds neither file, and skips
+# `make env-check`, which enforces what Compose cannot (see the note on
+# cloudflared's environment).
 #
 # Deliberate absences, each load-bearing:
 #   * `ports:` on lan-proxy ONLY    -> the app container is still unreachable
@@ -75,12 +82,15 @@ services:
     pids_limit: 256
 
     # --- configuration -----------------------------------------------------
-    # Secrets (TUNNEL_TOKEN, CF_ACCESS_AUD) live only in .env, which is
-    # gitignored and should be chmod 600. Never inline them here.
-    env_file: .env
+    # Rendered by `make env-render` (deploy/env.sh) from .env and/or the
+    # deploying runner's environment, mode 0600 and gitignored. It holds only
+    # the keys scoped `app` in deploy/env.keys, so the ingress tokens
+    # (TUNNEL_TOKEN, CF_DNS_API_TOKEN) never enter this container. Never
+    # inline a secret here.
+    env_file: .env.app
     environment:
       # `environment` wins over `env_file`, so these cannot be overridden by
-      # a stray line in .env — which is the point for NODE_ENV: it is what
+      # any rendered value, which is the point for NODE_ENV: it is what
       # makes the dev auth bypass refuse to initialize.
       NODE_ENV: production
       DATA_DIR: /data
@@ -114,7 +124,7 @@ services:
       # safe here because app has no profile: it is always interpolated, and
       # always needs this.
       - type: bind
-        source: ${HOST_DATA_DIR:?HOST_DATA_DIR must be set in .env}
+        source: ${HOST_DATA_DIR:?HOST_DATA_DIR must be set (.env or the deploy environment)}
         target: /data
         bind:
           create_host_path: false
@@ -161,7 +171,7 @@ services:
     # Deliberately NO `env_file:` here. cloudflared needs exactly one value,
     # so it gets exactly one value — CF_ACCESS_AUD and the rest of the app's
     # config never enter this container's environment. Compose interpolates
-    # ${TUNNEL_TOKEN} from ./.env.
+    # ${TUNNEL_TOKEN} from the rendered .env.compose.
     #
     # No `:?` on this service's variables (or lan-proxy's): Compose resolves
     # variables across the whole file, not just the services whose profile is

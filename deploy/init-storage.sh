@@ -2,12 +2,12 @@
 # ---------------------------------------------------------------------------
 # init-storage.sh — create Omnistor's data directory on the storage partition.
 #
-# Configured from .env (via deploy/env.sh, which never sources it):
+# Configured from the rendered .env.compose through deploy/env.sh (`make
+# init-storage` renders it first, from .env and then the environment):
 #   HOST_DATA_DIR          the directory to create, e.g. /storage/omnistor
 #   STORAGE_ROOT           the partition it must live on; default: its parent
 #   EXPECTED_STORAGE_UUID  the filesystem UUID that partition must have;
 #                          blank skips the check
-# Environment variables of the same names win over .env.
 #
 # Idempotent. Touches nothing under $STORAGE_ROOT except $HOST_DATA_DIR
 # itself. Needs no sudo and does no chown: the directory stays owned by the
@@ -63,13 +63,14 @@ if command -v findmnt >/dev/null 2>&1; then
   note "mounted from ${src:-?} (${fstype:-?}) uuid=${uuid:-?}"
   if [ -z "$EXPECTED_UUID" ]; then
     note "EXPECTED_STORAGE_UUID is blank — not checking which partition this is."
-    [ -z "$uuid" ] || note "to pin it, set EXPECTED_STORAGE_UUID=$uuid in .env"
+    [ -z "$uuid" ] || note "to pin it, set EXPECTED_STORAGE_UUID=$uuid (.env or the deploy variables)"
   elif [ -z "$uuid" ]; then
     note "findmnt reports no UUID for $STORAGE_ROOT — cannot compare with $EXPECTED_UUID"
   elif [ "$uuid" != "$EXPECTED_UUID" ]; then
     die "$STORAGE_ROOT is backed by UUID $uuid, expected $EXPECTED_UUID.
          Some other filesystem is mounted there. If you repartitioned on
-         purpose, set EXPECTED_STORAGE_UUID=$uuid in .env and re-run."
+         purpose, set EXPECTED_STORAGE_UUID=$uuid (.env or the deploy
+         variables) and re-run."
   else
     ok "backing device matches the expected UUID"
   fi

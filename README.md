@@ -282,7 +282,9 @@ Then open https://cloud.omniserv.me. You should get a one-time-PIN prompt.
 
 | Target | What it does |
 |---|---|
-| `make env-check` | check `.env` is complete for the profiles in `COMPOSE_PROFILES` (run by `up`, `restart`, `rebuild`) |
+| `make env-render` | merge `.env` (non-empty values) over the environment into `.env.compose` / `.env.app` (run by every stack target) |
+| `make env-check` | check the rendered config is complete for the profiles in `COMPOSE_PROFILES` (run by `up`, `restart`, `rebuild`) |
+| `make env-clean` | delete the rendered files (they hold secrets) |
 | `make init-storage` | create `HOST_DATA_DIR` (here `/storage/omnistor`) + sentinel, verify the partition (and its UUID, if `EXPECTED_STORAGE_UUID` is set) |
 | `make up` / `make down` | start (building if needed) / stop the stack |
 | `make logs` / `make ps` | follow logs / show status and published ports (expected: none) |
@@ -293,10 +295,18 @@ Then open https://cloud.omniserv.me. You should get a one-time-PIN prompt.
 
 ### Deploying to another environment
 
-Nothing host-specific lives in `docker-compose.yml` or the scripts; it all
-comes from `.env` (read by Compose itself, and by the deploy scripts through
-`deploy/env.sh`, which greps out only the public keys and never sources the
-file). The keys, with this deployment's values as the examples:
+Nothing host-specific lives in `docker-compose.yml` or the scripts. Every
+`make` target first renders the configuration (`deploy/env.sh`). For each key
+in `deploy/env.keys`, a **non-empty** value in `.env` wins; otherwise the value
+comes from the environment of whoever runs `make`, which on a deploy is the
+GitHub runner. The result is `.env.compose`, which Compose interpolates from
+(always through `deploy/compose.sh`, which strips the same keys from the shell
+so they cannot outrank it), and `.env.app`, the app's `env_file`. Both are
+mode 0600 and gitignored. `.env.app` holds only the app's own keys, so the
+tunnel and DNS tokens never enter the app container. Keys missing from
+`deploy/env.keys` are never passed on; `DEV_BYPASS_EMAIL` is deliberately one
+of them. The host-specific keys, with this deployment's values as the
+examples:
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -328,6 +338,68 @@ On **rootful** Docker, set `APP_USER=1000:1000` and, after `make
 init-storage`, `sudo chown 1000:1000` the data directory. After removing a
 profile from `COMPOSE_PROFILES`, run `make down && make up` so its container
 does not keep running (`make down` stops every profile's services).
+
+### Deploying from GitHub
+
+`.github/workflows/deploy.yml` deploys `master` on every push (and on demand
+from the Actions tab), through a **self-hosted runner on the server itself**.
+The app publishes no port, so nothing on the internet has to reach in.
+The job renders the config, runs `make env-check`, `make up` (which waits for
+the healthcheck) and `make verify`, and finally deletes the rendered files.
+
+**The repository is public, so these settings are not optional.** A
+self-hosted runner executes whatever a workflow tells it to, and a fork's pull
+request can bring its own workflow file:
+
+1. *Settings → Actions → General → Fork pull request workflows from outside
+   collaborators*: **Require approval for all outside collaborators**.
+2. *Settings → Environments → New environment* `production`. Under
+   *Deployment branches and tags*, allow **`master` only**. Create every secret
+   and variable below **in this environment**, not at repository level, so
+   no other branch or workflow can read them.
+3. Install the runner (*Settings → Actions → Runners → New self-hosted
+   runner*) as the **same unprivileged user that owns `HOST_DATA_DIR`**,
+   never as root, with the extra label **`omnistor`**, and install it as a
+   service (`sudo ./svc.sh install <user>`). Under rootless Docker the
+   service also needs the user's Docker socket. Add it to the runner's own
+   `.env` file (in the runner's install directory, unrelated to this repo's):
+   `DOCKER_HOST=unix:///run/user/<uid>/docker.sock`. The host also needs
+   `make`, `node` (for `make verify`) and `dig`/`curl` (for the LAN checks).
+
+Every key in `deploy/env.keys` is mapped in the workflow from the GitHub
+secret or variable of the same name (`test/deploy-env.test.ts` fails if the
+two drift apart). Anything left unset arrives empty, which counts as not set,
+so the default applies. To override a value on this host only, put it in
+`~/.config/omnistor/override.env` (or point the `OMNISTOR_OVERRIDE_FILE`
+variable elsewhere). The override must live outside the checkout, because
+`actions/checkout` deletes untracked files there.
+
+**Secrets** (environment `production` → *Secrets*):
+
+| Name | Needed |
+|---|---|
+| `CF_ACCESS_AUD` | always |
+| `TUNNEL_TOKEN` | with the `tunnel` profile |
+| `CF_DNS_API_TOKEN` | with the `lan` profile |
+
+**Variables** (environment `production` → *Variables*); this deployment's
+values are in `.env.example`:
+
+| Name | Needed |
+|---|---|
+| `CF_ACCESS_TEAM_DOMAIN`, `ALLOWED_EMAILS`, `PUBLIC_BASE_URL`, `HOST_DATA_DIR`, `COMPOSE_PROFILES` | always |
+| `ADMIN_EMAILS` | recommended |
+| `LAN_HOSTNAME`, `LAN_BIND_IP` | with the `lan` profile |
+| `LAN_HTTPS_PORT`, `LAN_HTTP_PORT`, `LAN_BASE_URL` | with `lan`, only for non-default ports |
+| `EXPECTED_STORAGE_UUID`, `STORAGE_NEIGHBOUR`, `STORAGE_ROOT` | optional host checks |
+| `APP_USER`, `APP_MEM_LIMIT` | only if not `0:0` / `1g` |
+| `MAX_FILE_SIZE`, `PER_USER_QUOTA_BYTES`, `STORAGE_QUOTA_BYTES`, `MIN_FREE_BYTES`, `CHUNK_SIZE`, `MAX_INFLIGHT_UPLOADS`, `LAN_SESSION_TTL_DAYS` | optional limits |
+| `PORT`, `HOST`, `WEB_DIR` | leave unset |
+| `OMNISTOR_OVERRIDE_FILE` | optional; default `~/.config/omnistor/override.env` |
+
+`make init-storage` stays a one-time manual step on a new host. Run it from a
+checkout with a `.env` (or with the same values exported) before the first
+deploy.
 
 ---
 
