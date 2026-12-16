@@ -41,7 +41,7 @@ jobs:
   deploy:
     # A fork inherits this file. Never let one even queue for the runner.
     if: ${{ !github.event.repository.fork }}
-    runs-on: [self-hosted, omnistor]
+    runs-on: [self-hosted]
     environment: production
     timeout-minutes: 30
 
@@ -72,6 +72,7 @@ jobs:
           CF_ACCESS_AUD:         ${{ secrets.CF_ACCESS_AUD }}
           TUNNEL_TOKEN:          ${{ secrets.TUNNEL_TOKEN }}
           CF_DNS_API_TOKEN:      ${{ secrets.CF_DNS_API_TOKEN }}
+          HOST_DATA_DIR:         ${{ secrets.HOST_DATA_DIR }}
           # Variables (environment `production` -> Variables)
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
           ALLOWED_EMAILS:        ${{ vars.ALLOWED_EMAILS }}
@@ -88,7 +89,6 @@ jobs:
           HOST:                  ${{ vars.HOST }}
           WEB_DIR:               ${{ vars.WEB_DIR }}
           COMPOSE_PROFILES:      ${{ vars.COMPOSE_PROFILES }}
-          HOST_DATA_DIR:         ${{ vars.HOST_DATA_DIR }}
           APP_USER:              ${{ vars.APP_USER }}
           APP_MEM_LIMIT:         ${{ vars.APP_MEM_LIMIT }}
           LAN_HOSTNAME:          ${{ vars.LAN_HOSTNAME }}
