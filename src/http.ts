@@ -17,6 +17,7 @@ const STATUS_FOR_CODE: Record<ApiErrorCode, ContentfulStatusCode> = {
   too_large: 413,
   quota_exceeded: 413,
   insufficient_storage: 507,
+  storage_full: 507,
   rate_limited: 429,
   gone: 410,
   internal: 500,

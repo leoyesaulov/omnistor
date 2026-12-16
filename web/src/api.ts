@@ -100,6 +100,8 @@ export function describeError(err: unknown): string {
       return 'You are out of storage. Delete something or ask an admin to raise your quota.';
     case 'insufficient_storage':
       return 'The server is low on disk space, so new uploads are being refused. Try again later.';
+    case 'storage_full':
+      return "The server's storage limit has been reached. Ask an admin to free space or raise the limit.";
     case 'too_large':
       return 'That file is bigger than the per-file limit allowed on this server.';
     case 'rate_limited':

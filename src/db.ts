@@ -289,6 +289,21 @@ export function usageBytes(db: Db, userId: number): number {
   return Number(r?.total ?? 0);
 }
 
+/**
+ * Logical bytes stored across every user, counted the same way as
+ * `usageBytes`: once per file node, so a deduplicated copy still counts.
+ */
+export function totalUsageBytes(db: Db): number {
+  const r = get<{ total: number }>(db, `SELECT COALESCE(SUM(size), 0) AS total FROM nodes WHERE kind = 'file'`, []);
+  return Number(r?.total ?? 0);
+}
+
+/** Declared size of every upload still in flight, whatever has arrived so far. */
+export function inflightReservedBytes(db: Db): number {
+  const r = get<{ total: number }>(db, 'SELECT COALESCE(SUM(total_size), 0) AS total FROM uploads', []);
+  return Number(r?.total ?? 0);
+}
+
 export function countReferences(db: Db, hash: string): number {
   const r = get<{ n: number }>(db, 'SELECT COUNT(*) AS n FROM nodes WHERE blob_hash = ?', [hash]);
   return Number(r?.n ?? 0);

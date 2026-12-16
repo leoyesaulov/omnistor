@@ -17,9 +17,11 @@ import {
   childByName,
   depthOf,
   get,
+  inflightReservedBytes,
   newNodeId,
   nodeDtoRow,
   run,
+  totalUsageBytes,
   tx,
   usageBytes,
   type Db,
@@ -98,6 +100,8 @@ function ticketFor(row: UploadRow): UploadTicketDTO {
 export function uploadRoutes(ctx: AppCtx): Hono<AuthEnv> {
   const app = new Hono<AuthEnv>();
   const { db, cfg } = ctx;
+  // Looked up per call rather than captured, so a test can stub it on a live server.
+  const probeFree = (): number => (ctx.freeSpace ?? freeSpace)(cfg).freeBytes;
 
   app.post('/uploads', async (c) => {
     const actor = c.get('actor');
@@ -128,10 +132,21 @@ export function uploadRoutes(ctx: AppCtx): Hono<AuthEnv> {
       }
     }
 
+    // Everything from here to the INSERT is synchronous, so two concurrent
+    // starts cannot both pass a reservation check that only one of them fits.
+    // Each in-flight upload is charged at its full declared size: staging
+    // files are sparse, so the disk has not actually reserved those bytes.
+    const reserved = inflightReservedBytes(db);
+
+    if (cfg.storageQuotaBytes !== null) {
+      if (totalUsageBytes(db) + reserved + rawSize > cfg.storageQuotaBytes) {
+        throw new ApiError('storage_full', `upload would exceed the server's ${cfg.storageQuotaBytes} byte storage limit`);
+      }
+    }
+
     // Disk guard: a full volume can wedge services that have nothing to do
     // with this app, so refuse before writing rather than after.
-    const { freeBytes } = freeSpace(cfg);
-    if (freeBytes - rawSize < cfg.minFreeBytes) {
+    if (probeFree() - reserved - rawSize < cfg.minFreeBytes) {
       throw new ApiError('insufficient_storage', 'not enough free space on the volume');
     }
 
@@ -195,6 +210,13 @@ export function uploadRoutes(ctx: AppCtx): Hono<AuthEnv> {
       // This is also what stops a lying `size`: every chunk length is derived
       // from the declaration, so bytes can never overrun the staging file.
       throw new ApiError('invalid', `chunk ${index} must be exactly ${expected} bytes, got ${buf.byteLength}`);
+    }
+
+    // The volume is shared with other services, so free space can vanish
+    // mid-upload. Refuse the chunk but keep the upload: the client retries
+    // or resumes once space comes back.
+    if (probeFree() - buf.byteLength < cfg.minFreeBytes) {
+      throw new ApiError('insufficient_storage', 'not enough free space on the volume; retry this chunk later');
     }
 
     const fh = await fsp.open(stagingPath(cfg, id), 'r+');

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppCtx, AuthEnv } from '../auth.ts';
 import { rootsFor } from '../acl.ts';
-import { usageBytes } from '../db.ts';
+import { totalUsageBytes, usageBytes } from '../db.ts';
 import type { MeDTO } from '../types.ts';
 
 export function meRoutes(ctx: AppCtx): Hono<AuthEnv> {
@@ -22,6 +22,10 @@ export function meRoutes(ctx: AppCtx): Hono<AuthEnv> {
         maxFileSize: ctx.cfg.maxFileSize,
         chunkSize: ctx.cfg.chunkSize,
       },
+      // Server-wide figures are operator information, not every user's business.
+      storage: actor.isAdmin
+        ? { usedBytes: totalUsageBytes(ctx.db), quotaBytes: ctx.cfg.storageQuotaBytes }
+        : null,
       lanBaseUrl: ctx.cfg.lanBaseUrl,
     };
     return c.json(body);

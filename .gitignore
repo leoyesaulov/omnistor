@@ -3,3 +3,5 @@ web/dist/
 .env
 *.local
 data/
+.env.*
+!.env.example
