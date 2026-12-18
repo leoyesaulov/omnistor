@@ -42,7 +42,7 @@ jobs:
     # A fork inherits this file. Never let one even queue for the runner.
     if: ${{ !github.event.repository.fork }}
     runs-on: [self-hosted]
-    environment: production
+    environment: omniserv-deploy
     timeout-minutes: 30
 
     # Every stack target in the Makefile re-renders first, but after the render
