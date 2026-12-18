@@ -69,36 +69,36 @@ jobs:
           # checkout, because actions/checkout cleans untracked files.
           OMNISTOR_OVERRIDE_FILE: ${{ vars.OMNISTOR_OVERRIDE_FILE || '~/.config/omnistor/override.env' }}
           # Secrets (environment `production` -> Secrets)
-          CF_ACCESS_AUD:         ${{ secrets.CF_ACCESS_AUD }}
-          TUNNEL_TOKEN:          ${{ secrets.TUNNEL_TOKEN }}
-          CF_DNS_API_TOKEN:      ${{ secrets.CF_DNS_API_TOKEN }}
-          HOST_DATA_DIR:         ${{ secrets.HOST_DATA_DIR }}
+          CF_ACCESS_AUD: ${{ secrets.CF_ACCESS_AUD }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+          CF_DNS_API_TOKEN: ${{ secrets.CF_DNS_API_TOKEN }}
           # Variables (environment `production` -> Variables)
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
-          ALLOWED_EMAILS:        ${{ vars.ALLOWED_EMAILS }}
-          ADMIN_EMAILS:          ${{ vars.ADMIN_EMAILS }}
-          PUBLIC_BASE_URL:       ${{ vars.PUBLIC_BASE_URL }}
-          MAX_FILE_SIZE:         ${{ vars.MAX_FILE_SIZE }}
-          PER_USER_QUOTA_BYTES:  ${{ vars.PER_USER_QUOTA_BYTES }}
-          STORAGE_QUOTA_BYTES:   ${{ vars.STORAGE_QUOTA_BYTES }}
-          MIN_FREE_BYTES:        ${{ vars.MIN_FREE_BYTES }}
-          CHUNK_SIZE:            ${{ vars.CHUNK_SIZE }}
-          MAX_INFLIGHT_UPLOADS:  ${{ vars.MAX_INFLIGHT_UPLOADS }}
-          LAN_SESSION_TTL_DAYS:  ${{ vars.LAN_SESSION_TTL_DAYS }}
-          PORT:                  ${{ vars.PORT }}
-          HOST:                  ${{ vars.HOST }}
-          WEB_DIR:               ${{ vars.WEB_DIR }}
-          COMPOSE_PROFILES:      ${{ vars.COMPOSE_PROFILES }}
-          APP_USER:              ${{ vars.APP_USER }}
-          APP_MEM_LIMIT:         ${{ vars.APP_MEM_LIMIT }}
-          LAN_HOSTNAME:          ${{ vars.LAN_HOSTNAME }}
-          LAN_BIND_IP:           ${{ vars.LAN_BIND_IP }}
-          LAN_HTTPS_PORT:        ${{ vars.LAN_HTTPS_PORT }}
-          LAN_HTTP_PORT:         ${{ vars.LAN_HTTP_PORT }}
-          LAN_BASE_URL:          ${{ vars.LAN_BASE_URL }}
-          STORAGE_ROOT:          ${{ vars.STORAGE_ROOT }}
+          HOST_DATA_DIR: ${{ vars.HOST_DATA_DIR }}
+          ALLOWED_EMAILS: ${{ vars.ALLOWED_EMAILS }}
+          ADMIN_EMAILS: ${{ vars.ADMIN_EMAILS }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+          MAX_FILE_SIZE: ${{ vars.MAX_FILE_SIZE }}
+          PER_USER_QUOTA_BYTES: ${{ vars.PER_USER_QUOTA_BYTES }}
+          STORAGE_QUOTA_BYTES: ${{ vars.STORAGE_QUOTA_BYTES }}
+          MIN_FREE_BYTES: ${{ vars.MIN_FREE_BYTES }}
+          CHUNK_SIZE: ${{ vars.CHUNK_SIZE }}
+          MAX_INFLIGHT_UPLOADS: ${{ vars.MAX_INFLIGHT_UPLOADS }}
+          LAN_SESSION_TTL_DAYS: ${{ vars.LAN_SESSION_TTL_DAYS }}
+          PORT: ${{ vars.PORT }}
+          HOST: ${{ vars.HOST }}
+          WEB_DIR: ${{ vars.WEB_DIR }}
+          COMPOSE_PROFILES: ${{ vars.COMPOSE_PROFILES }}
+          APP_USER: ${{ vars.APP_USER }}
+          APP_MEM_LIMIT: ${{ vars.APP_MEM_LIMIT }}
+          LAN_HOSTNAME: ${{ vars.LAN_HOSTNAME }}
+          LAN_BIND_IP: ${{ vars.LAN_BIND_IP }}
+          LAN_HTTPS_PORT: ${{ vars.LAN_HTTPS_PORT }}
+          LAN_HTTP_PORT: ${{ vars.LAN_HTTP_PORT }}
+          LAN_BASE_URL: ${{ vars.LAN_BASE_URL }}
+          STORAGE_ROOT: ${{ vars.STORAGE_ROOT }}
           EXPECTED_STORAGE_UUID: ${{ vars.EXPECTED_STORAGE_UUID }}
-          STORAGE_NEIGHBOUR:     ${{ vars.STORAGE_NEIGHBOUR }}
+          STORAGE_NEIGHBOUR: ${{ vars.STORAGE_NEIGHBOUR }}
         # env-clean first, so OMNISTOR_KEEP_RENDERED cannot keep a stale file.
         run: make env-clean env-render
 
