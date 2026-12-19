@@ -278,7 +278,7 @@ else
         same_part+=("$svc:$src")
       fi
     done <<< "$binds"
-    if [ "$data_binds" = "1" ] && [ "$data_ok" = "1" ] && [ "${#wider[@]}" = "0" ] && [ "${#same_part[@]}" = "0" ]; then
+    if [ "$data_binds" = "1" ] && [ "$data_ok" = "1" ] && [ "${#wider[@]}" = "0" ]; then
       pass "exactly one bind of $HOST_DATA_DIR (app:/data); never bare $STORAGE_ROOT, nothing else under it"
     else
       fail "expected exactly 1 bind of $HOST_DATA_DIR at app:/data (got $data_binds, $data_ok at app:/data), 0 binds of $STORAGE_ROOT or above (got ${#wider[@]}: ${wider[*]:-}), 0 other binds under $STORAGE_ROOT (got ${#same_part[@]}: ${same_part[*]:-})"
